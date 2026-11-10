@@ -1849,10 +1849,10 @@ final class RecordingManager: @unchecked Sendable {
 
     func nameSuggestions(for input: String) -> [String] {
         let trimmed = input.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return [] }
-        return Array(nameHistory
-            .filter { $0.localizedCaseInsensitiveContains(trimmed) && $0.caseInsensitiveCompare(trimmed) != .orderedSame }
-            .prefix(5))
+        guard !trimmed.isEmpty else { return nameHistory }
+        return nameHistory.filter {
+            $0.localizedCaseInsensitiveContains(trimmed) && $0.caseInsensitiveCompare(trimmed) != .orderedSame
+        }
     }
 
     /// Parses a filename stem into (prefix+timestamp, name) components.

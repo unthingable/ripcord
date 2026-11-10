@@ -7,6 +7,42 @@ private final class WeakWindowReference {
     weak var window: NSWindow?
 }
 
+private struct RecordingNameFieldAnchorPreferenceKey: PreferenceKey {
+    static let defaultValue: Anchor<CGRect>? = nil
+
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        if let next = nextValue() {
+            value = next
+        }
+    }
+}
+
+private struct RecordingNameFieldFramePreferenceKey: PreferenceKey {
+    static let defaultValue = CGRect.zero
+
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero { value = next }
+    }
+}
+
+private struct RecordingNameDropdownFramePreferenceKey: PreferenceKey {
+    static let defaultValue = CGRect.zero
+
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero { value = next }
+    }
+}
+
+private struct RecordingNameSuggestionRowHeightsPreferenceKey: PreferenceKey {
+    static let defaultValue: [String: CGFloat] = [:]
+
+    static func reduce(value: inout [String: CGFloat], nextValue: () -> [String: CGFloat]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
 struct ContentView: View {
     private enum WaveformDragHandle {
         case capture, pausedOut, pausedIn, editStart, editEnd
@@ -33,6 +69,14 @@ struct ContentView: View {
     @State private var micDevicePickerHovered = false
     @State private var micChannelPickerHovered = false
     @State private var waveformDragHandle: WaveformDragHandle?
+    @FocusState private var recordingNameFieldFocused: Bool
+    @State private var nameSuggestionListHovered = false
+    @State private var dismissedNameSuggestionQuery: String?
+    @State private var highlightedNameSuggestion: String?
+    @State private var recordingNameHasBeenEdited = false
+    @State private var isApplyingNameSuggestion = false
+    @State private var recordingNameFieldFrame = CGRect.zero
+    @State private var recordingNameDropdownFrame = CGRect.zero
     // Stored outside @State to avoid MainActor-isolation issues in NotificationCenter closures
     private static nonisolated(unsafe) var settingsCloseObserver: NSObjectProtocol?
 
@@ -40,6 +84,7 @@ struct ContentView: View {
         mainContent
             .padding(8)
             .frame(width: 320)
+            .coordinateSpace(name: "recordingNamePanel")
             .background(Color(nsColor: .windowBackgroundColor))
             .transaction { transaction in
                 transaction.animation = nil
@@ -81,6 +126,33 @@ struct ContentView: View {
                     manager.cancelPendingPostRecordingTranscription()
                 }
             }
+            .overlayPreferenceValue(RecordingNameFieldAnchorPreferenceKey.self) { anchor in
+                GeometryReader { proxy in
+                    if let anchor, shouldShowNameSuggestionDropdown {
+                        let fieldBounds = proxy[anchor]
+                        RecordingNameSuggestionsDropdown(
+                            suggestions: currentNameSuggestions,
+                            highlightedSuggestion: highlightedNameSuggestion,
+                            maxHeight: min(160, max(60, proxy.size.height - fieldBounds.maxY - 8)),
+                            onSelect: selectNameSuggestion,
+                            onHover: { nameSuggestionListHovered = $0 }
+                        )
+                        .frame(width: fieldBounds.width)
+                        .offset(x: fieldBounds.minX, y: fieldBounds.maxY + 4)
+                        .zIndex(100)
+                    }
+                }
+            }
+            .onPreferenceChange(RecordingNameFieldFramePreferenceKey.self) { recordingNameFieldFrame = $0 }
+            .onPreferenceChange(RecordingNameDropdownFramePreferenceKey.self) { recordingNameDropdownFrame = $0 }
+            .simultaneousGesture(
+                SpatialTapGesture().onEnded { tap in
+                    guard shouldShowNameSuggestionDropdown,
+                          !recordingNameFieldFrame.contains(tap.location),
+                          !recordingNameDropdownFrame.contains(tap.location) else { return }
+                    dismissNameSuggestions()
+                }
+            )
     }
 
     @ViewBuilder
@@ -722,33 +794,119 @@ struct ContentView: View {
 
     // MARK: - Name Field
 
+    private var currentNameSuggestions: [String] {
+        manager.nameSuggestions(for: manager.recordingName)
+    }
+
+    private var shouldShowNameSuggestionDropdown: Bool {
+        recordingNameHasBeenEdited
+            && (recordingNameFieldFocused || nameSuggestionListHovered)
+            && !currentNameSuggestions.isEmpty
+            && dismissedNameSuggestionQuery != manager.recordingName
+    }
+
     @ViewBuilder
     private var nameField: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            TextField("Name this recording\u{2026}", text: $manager.recordingName)
-                .textFieldStyle(.plain)
-                .font(.caption)
-                .padding(.horizontal, 4)
-                .padding(.vertical, 3)
-                .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: .textBackgroundColor)))
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(.secondary.opacity(0.3)))
-
-            let suggestions = manager.nameSuggestions(for: manager.recordingName)
-            if !manager.recordingName.isEmpty && !suggestions.isEmpty {
-                HStack(spacing: 4) {
-                    ForEach(suggestions, id: \.self) { suggestion in
-                        Button(suggestion) {
-                            manager.recordingName = suggestion
-                        }
-                        .font(.caption2)
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(.primary.opacity(0.08)))
-                    }
+        TextField("Name this recording\u{2026}", text: $manager.recordingName)
+            .textFieldStyle(.plain)
+            .font(.caption)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: .textBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(.secondary.opacity(0.3)))
+            .focused($recordingNameFieldFocused)
+            .anchorPreference(key: RecordingNameFieldAnchorPreferenceKey.self, value: .bounds) { $0 }
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: RecordingNameFieldFramePreferenceKey.self,
+                        value: proxy.frame(in: .named("recordingNamePanel"))
+                    )
                 }
             }
+            .onChange(of: recordingNameFieldFocused) { _, focused in
+                if focused {
+                    updateHighlightedNameSuggestion()
+                } else if !nameSuggestionListHovered {
+                    highlightedNameSuggestion = nil
+                }
+            }
+            .onChange(of: manager.recordingName) { _, newValue in
+                if isApplyingNameSuggestion {
+                    isApplyingNameSuggestion = false
+                } else {
+                    recordingNameHasBeenEdited = true
+                    if dismissedNameSuggestionQuery != newValue {
+                        dismissedNameSuggestionQuery = nil
+                    }
+                }
+                updateHighlightedNameSuggestion()
+            }
+            .onKeyPress(.upArrow) {
+                guard shouldShowNameSuggestionDropdown else { return .ignored }
+                moveHighlightedNameSuggestion(by: -1)
+                return .handled
+            }
+            .onKeyPress(.downArrow) {
+                guard shouldShowNameSuggestionDropdown else { return .ignored }
+                moveHighlightedNameSuggestion(by: 1)
+                return .handled
+            }
+            .onKeyPress(.return) {
+                guard shouldShowNameSuggestionDropdown,
+                      let highlightedNameSuggestion else { return .ignored }
+                selectNameSuggestion(highlightedNameSuggestion)
+                return .handled
+            }
+            .onKeyPress(.escape) {
+                guard shouldShowNameSuggestionDropdown else { return .ignored }
+                dismissNameSuggestions()
+                return .handled
+            }
+            .onDisappear {
+                nameSuggestionListHovered = false
+                highlightedNameSuggestion = nil
+                recordingNameHasBeenEdited = false
+                dismissedNameSuggestionQuery = nil
+            }
+            .onAppear {
+                recordingNameHasBeenEdited = false
+                dismissedNameSuggestionQuery = nil
+            }
+    }
+
+    private func updateHighlightedNameSuggestion() {
+        let suggestions = currentNameSuggestions
+        if let highlightedNameSuggestion, suggestions.contains(highlightedNameSuggestion) {
+            return
         }
+        highlightedNameSuggestion = suggestions.first
+    }
+
+    private func moveHighlightedNameSuggestion(by offset: Int) {
+        let suggestions = currentNameSuggestions
+        guard !suggestions.isEmpty else { return }
+
+        guard let highlightedNameSuggestion,
+              let currentIndex = suggestions.firstIndex(of: highlightedNameSuggestion) else {
+            self.highlightedNameSuggestion = suggestions.first
+            return
+        }
+        let nextIndex = min(max(currentIndex + offset, 0), suggestions.count - 1)
+        self.highlightedNameSuggestion = suggestions[nextIndex]
+    }
+
+    private func selectNameSuggestion(_ suggestion: String) {
+        isApplyingNameSuggestion = true
+        dismissedNameSuggestionQuery = suggestion
+        highlightedNameSuggestion = nil
+        manager.recordingName = suggestion
+        recordingNameFieldFocused = true
+    }
+
+    private func dismissNameSuggestions() {
+        dismissedNameSuggestionQuery = manager.recordingName
+        highlightedNameSuggestion = nil
     }
 
     // MARK: - Record Button
@@ -1319,6 +1477,101 @@ struct ContentView: View {
         let m = seconds / 60
         let s = seconds % 60
         return String(format: "%d:%02d", m, s)
+    }
+}
+
+private struct RecordingNameSuggestionsDropdown: View {
+    private static let minimumRowHeight: CGFloat = 26
+    private static let maximumVisibleRows = 5
+
+    let suggestions: [String]
+    let highlightedSuggestion: String?
+    let maxHeight: CGFloat
+    let onSelect: (String) -> Void
+    let onHover: (Bool) -> Void
+
+    @State private var rowHeights: [String: CGFloat] = [:]
+
+    private var viewportHeight: CGFloat {
+        let firstRowsHeight = suggestions.prefix(Self.maximumVisibleRows).reduce(CGFloat.zero) { height, suggestion in
+            height + (rowHeights[suggestion] ?? Self.minimumRowHeight)
+        }
+        let fiveRowsHeight = CGFloat(Self.maximumVisibleRows) * (Self.minimumRowHeight + 1)
+        return min(maxHeight, min(firstRowsHeight, fiveRowsHeight))
+    }
+
+    var body: some View {
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(suggestions, id: \.self) { suggestion in
+                        VStack(spacing: 0) {
+                            Button {
+                                onSelect(suggestion)
+                            } label: {
+                                Text(suggestion)
+                                    .font(.caption)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .frame(minHeight: Self.minimumRowHeight)
+                                    .background {
+                                        if suggestion == highlightedSuggestion {
+                                            RoundedRectangle(cornerRadius: 3)
+                                                .fill(Color.accentColor.opacity(0.15))
+                                        }
+                                    }
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+
+                            if suggestion != suggestions.last {
+                                Divider().padding(.leading, 8)
+                            }
+                        }
+                        .background {
+                            GeometryReader { proxy in
+                                Color.clear.preference(
+                                    key: RecordingNameSuggestionRowHeightsPreferenceKey.self,
+                                    value: [suggestion: proxy.size.height]
+                                )
+                            }
+                        }
+                        .id(suggestion)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4)
+            }
+            .frame(height: viewportHeight)
+            .scrollIndicators(.visible)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(.separator, lineWidth: 0.5)
+            )
+            .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: RecordingNameDropdownFramePreferenceKey.self,
+                        value: proxy.frame(in: .named("recordingNamePanel"))
+                    )
+                }
+            }
+            .onHover(perform: onHover)
+            .onPreferenceChange(RecordingNameSuggestionRowHeightsPreferenceKey.self) { rowHeights = $0 }
+            .onChange(of: highlightedSuggestion) { _, suggestion in
+                guard let suggestion else { return }
+                scrollProxy.scrollTo(suggestion, anchor: .center)
+            }
+            .onChange(of: suggestions) { _, _ in
+                guard let highlightedSuggestion else { return }
+                scrollProxy.scrollTo(highlightedSuggestion, anchor: .center)
+            }
+        }
     }
 }
 
