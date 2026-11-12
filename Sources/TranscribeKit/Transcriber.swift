@@ -36,10 +36,14 @@ public final class Transcriber: @unchecked Sendable {
         case .lseend:
             let modelsDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("FluidAudio/Models")
-                .appendingPathComponent(Repo.lseend.folderName)
             let variant = LSEENDVariant.dihard3
-            return FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent(variant.modelFile).path)
-                && FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent(variant.configFile).path)
+            let repo = variant.repo
+            let modelFile = variant.fileName(forStep: .step100ms)
+            let relativePath = repo.subPath.map { "\($0)/\(modelFile)" } ?? modelFile
+            let modelURL = modelsDir
+                .appendingPathComponent(repo.folderName)
+                .appendingPathComponent(relativePath)
+            return FileManager.default.fileExists(atPath: modelURL.path)
         case .sortformer:
             let modelsDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("FluidAudio/Models")
@@ -58,7 +62,7 @@ public final class Transcriber: @unchecked Sendable {
         let asrVersion: AsrModelVersion = version == .v2 ? .v2 : .v3
         let asrModels = try await AsrModels.downloadAndLoad(version: asrVersion)
         let asr = AsrManager()
-        try await asr.initialize(models: asrModels)
+        try await asr.loadModels(asrModels)
 
         progress(0.5)
 
@@ -67,7 +71,7 @@ public final class Transcriber: @unchecked Sendable {
             let diarizer = OfflineDiarizerManager()
             try await diarizer.prepareModels()
         case .lseend:
-            _ = try await LSEENDModelDescriptor.loadFromHuggingFace(variant: .dihard3)
+            _ = try await LSEENDModel.loadFromHuggingFace(variant: .dihard3)
             _ = try await DiarizerModels.download()
         case .sortformer:
             _ = try await SortformerModels.loadFromHuggingFace(config: .default)
@@ -141,7 +145,8 @@ public final class Transcriber: @unchecked Sendable {
             }
         }
         defer { progressTask.cancel() }
-        let asrResult = try await asr.transcribe(processURL)
+        var decoderState = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
+        let asrResult = try await asr.transcribe(processURL, decoderState: &decoderState)
         progress(.transcribing, 1)
         let duration = asrResult.duration > 0 ? asrResult.duration : audioDuration
 
@@ -221,9 +226,8 @@ public final class Transcriber: @unchecked Sendable {
     // MARK: - Diarization Engines
 
     private func diarizeWithLSEEND(fileURL: URL) async throws -> DiarizationResult {
-        let descriptor = try await LSEENDModelDescriptor.loadFromHuggingFace(variant: .dihard3)
-        let diarizer = LSEENDDiarizer(computeUnits: .cpuOnly)
-        try diarizer.initialize(descriptor: descriptor)
+        let model = try await LSEENDModel.loadFromHuggingFace(variant: .dihard3)
+        let diarizer = try LSEENDDiarizer(model: model)
         let timeline = try diarizer.processComplete(audioFileURL: fileURL)
 
         // Extract speaker embeddings using the WeSpeaker model for identification
@@ -245,7 +249,16 @@ public final class Transcriber: @unchecked Sendable {
             diarizerConfig = diarizerConfig.withSpeakers(min: min, max: max)
         }
 
-        diarizerConfig.clustering.threshold = config.clusteringThreshold ?? 0.75
+        // The pinned fork used cosine similarity; v0.18.3 expects Euclidean
+        // distance between normalized embeddings. Translate the stored setting
+        // so Low / Medium / High keep their existing speaker-count behavior.
+        let similarityThreshold = min(1, max(0, config.clusteringThreshold ?? 0.75))
+        // At sensitivity 1 the old cut was zero. Use the smallest valid
+        // positive distance so the CLI can still request that endpoint.
+        diarizerConfig.clustering.threshold = max(Double.leastNonzeroMagnitude, sqrt(2 - 2 * similarityThreshold))
+        // v0.18.2 changed this default. Keep the old exclusive output during
+        // the compatibility spike so transcript attribution remains comparable.
+        diarizerConfig.postProcessing.exclusiveSegments = true
         if let t = config.speechThreshold {
             diarizerConfig.segmentation.speechOnsetThreshold = t
             diarizerConfig.segmentation.speechOffsetThreshold = t
@@ -429,7 +442,7 @@ public final class Transcriber: @unchecked Sendable {
                     embedding: [],
                     startTimeSeconds: seg.startTime,
                     endTimeSeconds: seg.endTime,
-                    qualityScore: seg.confidence))
+                    qualityScore: seg.activity))
             }
         }
         segments.sort { $0.startTimeSeconds < $1.startTimeSeconds }

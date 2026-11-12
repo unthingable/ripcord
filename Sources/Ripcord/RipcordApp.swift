@@ -65,7 +65,7 @@ struct RipcordApp: App {
         }
 
         Window("Live Transcript", id: "copilot") {
-            CopilotView(manager: manager)
+            LiveTranscriptView(manager: manager)
         }
         .defaultSize(width: 600, height: 500)
     }
@@ -80,8 +80,7 @@ struct RipcordApp: App {
         case .error:
             return statusSymbol("exclamationmark.triangle", tint: .systemRed)
         default:
-            innerTint = manager.liveTranscriptEnabled && manager.liveTranscriptStream != nil
-                ? .systemPurple : nil
+            innerTint = manager.liveTranscriptIsActive ? .systemPurple : nil
         }
 
         return inputColoredIcon(innerTint: innerTint)
@@ -92,9 +91,11 @@ struct RipcordApp: App {
         case .starting:
             return "Starting"
         case .buffering:
-            return manager.liveTranscriptEnabled && manager.liveTranscriptStream != nil
-                ? "Buffering audio; Live Transcript active"
-                : "Buffering audio"
+            if manager.liveTranscriptIsActive { return "Buffering audio; Live Transcript active" }
+            if manager.liveTranscriptEnabled && manager.liveTranscriptStream != nil {
+                return "Buffering audio; Live Transcript stopped"
+            }
+            return "Buffering audio"
         case .recording:
             return manager.isSilencePaused ? "Recording; paused for silence" : "Recording"
         case .paused:

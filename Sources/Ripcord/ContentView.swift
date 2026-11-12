@@ -1292,8 +1292,7 @@ struct ContentView: View {
             .help("Stereo: mixed together\nSplit: system in left, mic in right")
 
             VStack(spacing: 2) {
-                let active = manager.liveTranscriptEnabled
-                    && manager.liveTranscriptStream != nil
+                let active = manager.liveTranscriptIsActive
                 Image(systemName: active ? "text.bubble.fill" : "text.bubble")
                     .font(.system(size: 9))
                     .frame(height: 10)

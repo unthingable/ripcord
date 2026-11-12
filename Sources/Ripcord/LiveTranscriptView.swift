@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Live transcript window. Phase 2: transcript only. Phase 3 will add chat + sidebar.
-struct CopilotView: View {
+struct LiveTranscriptView: View {
     var manager: RecordingManager
     private var transcriptState: TranscriptState { manager.transcriptState }
     @State private var chunkSize: Double = 3.0
@@ -51,19 +51,35 @@ struct CopilotView: View {
                 VStack(spacing: 6) {
                     configRow("Chunk", value: $chunkSize, range: 1.0...8.0, step: 0.5,
                               defaultValue: 3.0, format: "%.1fs") {
-                        Task { await manager.setLiveTranscriptChunkSize(chunkSize) }
+                        let requested = chunkSize
+                        Task {
+                            await manager.setLiveTranscriptChunkSize(requested)
+                            if chunkSize == requested { chunkSize = manager.liveTranscriptChunkSize }
+                        }
                     }
                     configRow("Lookahead", value: $rightContext, range: 0.0...2.0, step: 0.1,
                               defaultValue: 1.0, format: "%.1fs") {
-                        Task { await manager.setLiveTranscriptRightContext(rightContext) }
+                        let requested = rightContext
+                        Task {
+                            await manager.setLiveTranscriptRightContext(requested)
+                            if rightContext == requested { rightContext = manager.liveTranscriptRightContext }
+                        }
                     }
                     configRow("Min context", value: $minContext, range: 2.0...10.0, step: 0.5,
                               defaultValue: 5.0, format: "%.1fs") {
-                        Task { await manager.setLiveTranscriptMinContext(minContext) }
+                        let requested = minContext
+                        Task {
+                            await manager.setLiveTranscriptMinContext(requested)
+                            if minContext == requested { minContext = manager.liveTranscriptMinContext }
+                        }
                     }
                     configRow("Confirm", value: $confirmThreshold, range: 0.3...0.95, step: 0.05,
                               defaultValue: 0.65, format: "%.2f") {
-                        Task { await manager.setLiveTranscriptConfirmThreshold(confirmThreshold) }
+                        let requested = confirmThreshold
+                        Task {
+                            await manager.setLiveTranscriptConfirmThreshold(requested)
+                            if confirmThreshold == requested { confirmThreshold = manager.liveTranscriptConfirmThreshold }
+                        }
                     }
                 }
                 .controlSize(.small)
@@ -74,6 +90,13 @@ struct CopilotView: View {
             }
 
             Divider()
+
+            if let message = transcriptState.sourceErrors["sys"] {
+                sourceError("System audio transcription stopped", message: message)
+            }
+            if manager.micEnabled, let message = transcriptState.sourceErrors["mic"] {
+                sourceError("Microphone transcription stopped", message: message)
+            }
 
             // Transcript
             if transcriptState.turns.isEmpty {
@@ -120,8 +143,7 @@ struct CopilotView: View {
 
     @ViewBuilder
     private var statusBadge: some View {
-        let streaming = manager.liveTranscriptEnabled
-            && manager.liveTranscriptStream != nil
+        let streaming = manager.liveTranscriptIsActive
         HStack(spacing: 4) {
             Circle()
                 .fill(streaming ? .green : .gray)
@@ -132,6 +154,16 @@ struct CopilotView: View {
         }
     }
 
+    private func sourceError(_ title: String, message: String) -> some View {
+        Label(title, systemImage: "exclamationmark.circle")
+            .help(message)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal)
+            .padding(.top, 8)
+    }
+
     @ViewBuilder
     private var emptyState: some View {
         VStack(spacing: 8) {
@@ -139,8 +171,16 @@ struct CopilotView: View {
             Image(systemName: "waveform")
                 .font(.largeTitle)
                 .foregroundStyle(.tertiary)
-            if manager.liveTranscriptEnabled {
+            if manager.liveTranscriptIsActive {
                 Text("Waiting for speech…")
+                    .foregroundStyle(.secondary)
+            } else if manager.liveTranscriptEnabled && manager.liveTranscriptSetupInProgress {
+                Text("Starting live transcription…")
+                    .foregroundStyle(.secondary)
+            } else if manager.liveTranscriptEnabled {
+                Text(manager.liveTranscriptStream == nil
+                    ? "Live transcription unavailable"
+                    : "Live transcription offline")
                     .foregroundStyle(.secondary)
             } else {
                 Text("Live transcript is off")

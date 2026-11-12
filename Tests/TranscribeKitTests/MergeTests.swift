@@ -39,8 +39,8 @@ func makeSeg(speaker: String, start: Float, end: Float) -> TimedSpeakerSegment {
         qualityScore: 1.0)
 }
 
-func makeWord(_ text: String, start: Double, end: Double) -> WordTiming {
-    WordTiming(word: text, startTime: start, endTime: end, confidence: 0.9)
+func makeWord(_ text: String, start: Double, end: Double) -> TranscribeKit.WordTiming {
+    TranscribeKit.WordTiming(word: text, startTime: start, endTime: end, confidence: 0.9)
 }
 
 // MARK: - Tests

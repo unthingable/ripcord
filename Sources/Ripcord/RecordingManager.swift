@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreAudio
+import FluidAudio
 import Foundation
 import Observation
 import os.log
@@ -249,8 +250,23 @@ final class RecordingManager: @unchecked Sendable {
 
     // Live transcript streaming
     private(set) var liveTranscriptStream: LiveTranscriptStream?
+    @MainActor private(set) var liveTranscriptSetupInProgress = false
     private var transcriptSocketServer: TranscriptSocketServer?
-    private let liveTranscriptLock = NSLock()
+    // The audio processing queue owns this pointer and the final handoff drain.
+    @ObservationIgnored private var liveTranscriptCaptureStream: LiveTranscriptStream?
+    @ObservationIgnored @MainActor private var liveTranscriptStarting: LiveTranscriptStream?
+    @ObservationIgnored @MainActor private var liveTranscriptStopTask: Task<Void, Never>?
+    @ObservationIgnored @MainActor private var liveTranscriptSettingsTask: Task<SlidingWindowAsrConfig, Error>?
+
+    @MainActor
+    var liveTranscriptIsActive: Bool {
+        liveTranscriptEnabled
+            && liveTranscriptStream != nil
+            && transcriptState.hasActiveSource(
+                systemEnabled: systemCaptureEnabled,
+                microphoneAvailable: micEnabled && micStatus == .active
+            )
+    }
 
     // App-scoped transcript state — survives window close/open so reopening
     // doesn't replay the backlog word-by-word.
@@ -451,14 +467,19 @@ final class RecordingManager: @unchecked Sendable {
         // Live transcript
         liveTranscriptEnabled = defaults.bool(forKey: SettingsKey.liveTranscriptEnabled)
         autoLiveTranscript = defaults.bool(forKey: SettingsKey.autoLiveTranscript)
-        let savedChunk = defaults.double(forKey: SettingsKey.liveTranscriptChunkSize)
-        liveTranscriptChunkSize = savedChunk > 0 ? savedChunk : 3.0
-        let savedRC = defaults.double(forKey: SettingsKey.liveTranscriptRightContext)
-        liveTranscriptRightContext = savedRC > 0 ? savedRC : 1.0
-        let savedMinCtx = defaults.double(forKey: SettingsKey.liveTranscriptMinContext)
-        liveTranscriptMinContext = savedMinCtx > 0 ? savedMinCtx : 5.0
-        let savedThresh = defaults.double(forKey: SettingsKey.liveTranscriptConfirmThreshold)
-        liveTranscriptConfirmThreshold = savedThresh > 0 ? savedThresh : 0.65
+        let savedChunk = (defaults.object(forKey: SettingsKey.liveTranscriptChunkSize) as? Double) ?? 3.0
+        let savedRC = (defaults.object(forKey: SettingsKey.liveTranscriptRightContext) as? Double) ?? 1.0
+        let savedMinCtx = (defaults.object(forKey: SettingsKey.liveTranscriptMinContext) as? Double) ?? 5.0
+        let savedThresh = (defaults.object(forKey: SettingsKey.liveTranscriptConfirmThreshold) as? Double) ?? 0.65
+        if (try? LiveTranscriptStream.configuration(
+            chunkSeconds: savedChunk, rightContextSeconds: savedRC,
+            minContextForConfirmation: savedMinCtx, confirmationThreshold: savedThresh
+        )) != nil {
+            liveTranscriptChunkSize = savedChunk
+            liveTranscriptRightContext = savedRC
+            liveTranscriptMinContext = savedMinCtx
+            liveTranscriptConfirmThreshold = savedThresh
+        }
 
         refreshSystemMicMode()
         deviceEnumerator.onDevicesChanged = { [weak self] devices in
@@ -1746,6 +1767,7 @@ final class RecordingManager: @unchecked Sendable {
         UserDefaults.standard.set(enabled, forKey: SettingsKey.autoLiveTranscript)
     }
 
+    @MainActor
     func setLiveTranscriptEnabled(_ enabled: Bool) async {
         liveTranscriptEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: SettingsKey.liveTranscriptEnabled)
@@ -2025,19 +2047,21 @@ final class RecordingManager: @unchecked Sendable {
             respond("{\"type\":\"response\",\"cmd\":\"stop\",\"ok\":true}")
 
         case "configure":
-            if let chunk = obj["chunkSize"] as? Double {
-                await setLiveTranscriptChunkSize(chunk)
+            do {
+                let config = try await updateLiveTranscriptConfiguration(
+                    chunk: obj["chunkSize"] as? Double,
+                    lookahead: obj["rightContext"] as? Double,
+                    minContext: obj["minContext"] as? Double,
+                    confirmation: obj["confirmThreshold"] as? Double
+                )
+                respond("{\"type\":\"response\",\"cmd\":\"configure\",\"ok\":true,\"chunkSize\":\(config.chunkSeconds),\"rightContext\":\(config.rightContextSeconds),\"minContext\":\(config.minContextForConfirmation),\"confirmThreshold\":\(config.confirmationThreshold)}")
+            } catch {
+                let response = ["type": "error", "cmd": "configure", "message": error.localizedDescription]
+                if let data = try? JSONSerialization.data(withJSONObject: response),
+                   let line = String(data: data, encoding: .utf8) {
+                    respond(line)
+                }
             }
-            if let rc = obj["rightContext"] as? Double {
-                await setLiveTranscriptRightContext(rc)
-            }
-            if let mc = obj["minContext"] as? Double {
-                await setLiveTranscriptMinContext(mc)
-            }
-            if let ct = obj["confirmThreshold"] as? Double {
-                await setLiveTranscriptConfirmThreshold(ct)
-            }
-            respond("{\"type\":\"response\",\"cmd\":\"configure\",\"ok\":true,\"chunkSize\":\(liveTranscriptChunkSize),\"rightContext\":\(liveTranscriptRightContext),\"minContext\":\(liveTranscriptMinContext),\"confirmThreshold\":\(liveTranscriptConfirmThreshold)}")
 
         case "setMic":
             if let enabled = obj["enabled"] as? Bool {
@@ -2062,88 +2086,155 @@ final class RecordingManager: @unchecked Sendable {
 
     // MARK: - Live Transcript
 
+    @MainActor
     func startLiveTranscript() async {
-        guard liveTranscriptEnabled else { return }
-        guard let server = transcriptSocketServer else { return }
+        if let liveTranscriptStopTask { await liveTranscriptStopTask.value }
+        guard liveTranscriptEnabled, let server = transcriptSocketServer,
+              liveTranscriptStarting == nil, liveTranscriptStream == nil else { return }
 
         let stream = LiveTranscriptStream(socketServer: server)
+        liveTranscriptStarting = stream
+        liveTranscriptSetupInProgress = true
         do {
-            try await stream.start(
-                chunkSeconds: liveTranscriptChunkSize,
-                rightContextSeconds: liveTranscriptRightContext,
+            let config = try LiveTranscriptStream.configuration(
+                chunkSeconds: liveTranscriptChunkSize, rightContextSeconds: liveTranscriptRightContext,
                 minContextForConfirmation: liveTranscriptMinContext,
                 confirmationThreshold: liveTranscriptConfirmThreshold
             )
+            try await stream.configure(config)
         } catch {
-            logger.error("Live transcript start failed: \(error.localizedDescription)")
-            if state != .recording && state != .paused {
-                state = .error("Live transcript: \(error.localizedDescription)")
+            guard liveTranscriptStarting === stream else { return }
+            liveTranscriptSetupInProgress = false
+            await stopLiveTranscript()
+            if liveTranscriptEnabled, liveTranscriptStarting == nil, liveTranscriptStream == nil {
+                reportLiveTranscriptError(error)
             }
             return
         }
 
-        liveTranscriptLock.withLock { liveTranscriptStream = stream }
+        guard liveTranscriptStarting === stream else { return }
+        liveTranscriptStarting = nil
+        liveTranscriptSetupInProgress = false
+        transcriptState.clear()
+        transcriptState.startConsuming(stream.wordStream)
+        audioProcessingQueue.sync { liveTranscriptCaptureStream = stream }
+        liveTranscriptStream = stream
         liveTranscriptClientCount = server.connectedClientCount
-
-        // Attach app-scoped transcript state to the word stream so turns
-        // accumulate regardless of whether the transcript window is open.
-        if let wordStream = stream.wordStream {
-            await MainActor.run {
-                self.transcriptState.clear()
-                self.transcriptState.startConsuming(wordStream)
-            }
-        }
     }
 
+    @MainActor
     func stopLiveTranscript() async {
-        let stream = liveTranscriptLock.withLock { () -> LiveTranscriptStream? in
-            let s = liveTranscriptStream
-            liveTranscriptStream = nil
-            return s
+        if let liveTranscriptStopTask {
+            await liveTranscriptStopTask.value
+            return
         }
-        await stream?.stop()
+        let stream = liveTranscriptStream ?? liveTranscriptStarting
+        liveTranscriptStarting = nil
+        liveTranscriptSetupInProgress = false
         liveTranscriptClientCount = 0
-        await MainActor.run { self.transcriptState.stopConsuming() }
+        guard let stream else { return }
+
+        // Choose the cutoff on the same queue that feeds the stream. Drain
+        // queued capture up to this host frame before removing its destination.
+        audioProcessingQueue.sync {
+            guard liveTranscriptCaptureStream != nil else { return }
+            let cutoff = AudioSampleTiming.from(nil, sampleRate: AudioConstants.sampleRate).hostFramePosition
+            flushAudioHandoffs(liveTranscriptCutoff: cutoff)
+            liveTranscriptCaptureStream = nil
+        }
+        liveTranscriptStream = nil
+
+        let task = Task {
+            await stream.stop()
+            await transcriptState.finishConsuming()
+            liveTranscriptStopTask = nil
+        }
+        liveTranscriptStopTask = task
+        await task.value
     }
 
+    @MainActor
     func setLiveTranscriptChunkSize(_ size: Double) async {
-        liveTranscriptChunkSize = size
-        UserDefaults.standard.set(size, forKey: SettingsKey.liveTranscriptChunkSize)
-        await reconfigureLiveTranscript()
+        do { _ = try await updateLiveTranscriptConfiguration(chunk: size) }
+        catch { reportLiveTranscriptError(error) }
     }
 
+    @MainActor
     func setLiveTranscriptRightContext(_ value: Double) async {
-        liveTranscriptRightContext = value
-        UserDefaults.standard.set(value, forKey: SettingsKey.liveTranscriptRightContext)
-        await reconfigureLiveTranscript()
+        do { _ = try await updateLiveTranscriptConfiguration(lookahead: value) }
+        catch { reportLiveTranscriptError(error) }
     }
 
+    @MainActor
     func setLiveTranscriptMinContext(_ value: Double) async {
-        liveTranscriptMinContext = value
-        UserDefaults.standard.set(value, forKey: SettingsKey.liveTranscriptMinContext)
-        await reconfigureLiveTranscript()
+        do { _ = try await updateLiveTranscriptConfiguration(minContext: value) }
+        catch { reportLiveTranscriptError(error) }
     }
 
+    @MainActor
     func setLiveTranscriptConfirmThreshold(_ value: Double) async {
-        liveTranscriptConfirmThreshold = value
-        UserDefaults.standard.set(value, forKey: SettingsKey.liveTranscriptConfirmThreshold)
-        await reconfigureLiveTranscript()
+        do { _ = try await updateLiveTranscriptConfiguration(confirmation: value) }
+        catch { reportLiveTranscriptError(error) }
     }
 
-    private func reconfigureLiveTranscript() async {
-        guard let stream = liveTranscriptLock.withLock({ liveTranscriptStream }) else { return }
-        do {
-            try await stream.reconfigure(
-                chunkSeconds: liveTranscriptChunkSize,
-                rightContextSeconds: liveTranscriptRightContext,
-                minContextForConfirmation: liveTranscriptMinContext,
-                confirmationThreshold: liveTranscriptConfirmThreshold
+    @MainActor
+    private func updateLiveTranscriptConfiguration(
+        chunk: Double? = nil, lookahead: Double? = nil,
+        minContext: Double? = nil, confirmation: Double? = nil
+    ) async throws -> SlidingWindowAsrConfig {
+        let previous = liveTranscriptSettingsTask
+        let task = Task {
+            if let previous { _ = await previous.result }
+            if let liveTranscriptStopTask { await liveTranscriptStopTask.value }
+            let config = try LiveTranscriptStream.configuration(
+                chunkSeconds: chunk ?? liveTranscriptChunkSize,
+                rightContextSeconds: lookahead ?? liveTranscriptRightContext,
+                minContextForConfirmation: minContext ?? liveTranscriptMinContext,
+                confirmationThreshold: confirmation ?? liveTranscriptConfirmThreshold
             )
-        } catch {
-            logger.error("Live transcript reconfigure failed: \(error.localizedDescription)")
-            if state != .recording && state != .paused {
-                state = .error("Live transcript reconfigure: \(error.localizedDescription)")
+            guard chunk != nil || lookahead != nil || minContext != nil || confirmation != nil else { return config }
+
+            if let stream = liveTranscriptStream ?? liveTranscriptStarting {
+                do {
+                    try await stream.configure(config)
+                } catch let error as LiveTranscriptStream.ReplacementFailed {
+                    // The previous jobs have drained and cannot be restored.
+                    // Close the failed configuration and keep the applied settings.
+                    if liveTranscriptStream === stream || liveTranscriptStarting === stream {
+                        await stopLiveTranscript()
+                    }
+                    throw error
+                }
+                guard liveTranscriptStream === stream || liveTranscriptStarting === stream else {
+                    throw CancellationError()
+                }
             }
+            saveLiveTranscriptConfiguration(config)
+            return config
+        }
+        liveTranscriptSettingsTask = task
+        return try await task.value
+    }
+
+    @MainActor
+    private func saveLiveTranscriptConfiguration(_ config: SlidingWindowAsrConfig) {
+        liveTranscriptChunkSize = config.chunkSeconds
+        liveTranscriptRightContext = config.rightContextSeconds
+        liveTranscriptMinContext = config.minContextForConfirmation
+        liveTranscriptConfirmThreshold = config.confirmationThreshold
+        let defaults = UserDefaults.standard
+        defaults.set(liveTranscriptChunkSize, forKey: SettingsKey.liveTranscriptChunkSize)
+        defaults.set(liveTranscriptRightContext, forKey: SettingsKey.liveTranscriptRightContext)
+        defaults.set(liveTranscriptMinContext, forKey: SettingsKey.liveTranscriptMinContext)
+        defaults.set(liveTranscriptConfirmThreshold, forKey: SettingsKey.liveTranscriptConfirmThreshold)
+    }
+
+    @MainActor
+    private func reportLiveTranscriptError(_ error: Error) {
+        guard !(error is CancellationError) else { return }
+        logger.error("Live transcript setup failed: \(error.localizedDescription)")
+        if state != .recording && state != .paused {
+            state = .error("Live transcript: \(error.localizedDescription)")
         }
     }
 
@@ -2161,13 +2252,13 @@ final class RecordingManager: @unchecked Sendable {
         audioProcessingTimer = timer
     }
 
-    private func flushAudioHandoffs() {
+    private func flushAudioHandoffs(liveTranscriptCutoff: Int64? = nil) {
         let sysDrain = systemSampleHandoff.drain()
         if sysDrain.droppedSamples > 0 {
             logger.error("System audio handoff dropped \(sysDrain.droppedSamples) samples")
         }
         if !sysDrain.chunks.isEmpty {
-            processSystemChunks(sysDrain.chunks)
+            processSystemChunks(sysDrain.chunks, liveTranscriptCutoff: liveTranscriptCutoff)
         }
 
         let micDrain = micSampleHandoff.drain()
@@ -2175,27 +2266,23 @@ final class RecordingManager: @unchecked Sendable {
             logger.error("Mic audio handoff dropped \(micDrain.droppedSamples) samples")
         }
         if !micDrain.chunks.isEmpty {
-            processMicChunks(micDrain.chunks)
+            processMicChunks(micDrain.chunks, liveTranscriptCutoff: liveTranscriptCutoff)
         }
     }
 
-    private func processSystemChunks(_ chunks: [AudioSampleChunk]) {
+    private func processSystemChunks(_ chunks: [AudioSampleChunk], liveTranscriptCutoff: Int64?) {
         routeChunks(chunks, peakAccum: &systemPeakAccum,
                     pendingArray: &pendingSystemChunks, buffer: systemBuffer)
-        for chunk in chunks {
-            chunk.samples.withUnsafeBufferPointer { samples in
-                liveTranscriptLock.withLock { liveTranscriptStream }?.feedSystemAudio(samples)
-            }
+        if let stream = liveTranscriptCaptureStream {
+            for chunk in chunks { stream.feedSystemAudio(chunk, before: liveTranscriptCutoff) }
         }
     }
 
-    private func processMicChunks(_ chunks: [AudioSampleChunk]) {
+    private func processMicChunks(_ chunks: [AudioSampleChunk], liveTranscriptCutoff: Int64?) {
         routeChunks(chunks, peakAccum: &micPeakAccum,
                     pendingArray: &pendingMicChunks, buffer: micBuffer)
-        for chunk in chunks {
-            chunk.samples.withUnsafeBufferPointer { samples in
-                liveTranscriptLock.withLock { liveTranscriptStream }?.feedMicAudio(samples)
-            }
+        if let stream = liveTranscriptCaptureStream {
+            for chunk in chunks { stream.feedMicAudio(chunk, before: liveTranscriptCutoff) }
         }
     }
 

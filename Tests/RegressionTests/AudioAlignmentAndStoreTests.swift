@@ -395,6 +395,33 @@ final class AudioAlignmentAndStoreTests: XCTestCase {
         XCTAssertEqual(MicGainStore.linearMultiplier(forDB: 20), 10, accuracy: 0.0001)
     }
 
+    @MainActor
+    func testLiveTranscriptRevisionRetractsOnlyTargetSourceHypotheses() {
+        let state = TranscriptState()
+        state.apply(.word(TranscriptWord(
+            word: "hello", start: 0, end: 0.4, source: "sys",
+            confirmedThrough: 0.4, isHypothesis: false
+        )))
+        state.apply(.word(TranscriptWord(
+            word: "wrong", start: 0.5, end: 0.9, source: "sys",
+            confirmedThrough: 0.4, isHypothesis: true
+        )))
+        state.apply(.word(TranscriptWord(
+            word: "yeah", start: 0.6, end: 0.8, source: "mic",
+            confirmedThrough: 0, isHypothesis: true
+        )))
+
+        state.apply(.retractHypotheses(source: "sys", from: 0.5))
+        state.apply(.word(TranscriptWord(
+            word: "right", start: 0.5, end: 0.9, source: "sys",
+            confirmedThrough: 0.4, isHypothesis: true
+        )))
+
+        let words = state.turns.flatMap { turn in turn.phrases.flatMap(\.words) }
+        XCTAssertEqual(words.map(\.word), ["hello", "yeah", "right"])
+        XCTAssertEqual(state.confirmedEnd(for: "sys"), 0.4)
+    }
+
     private func chunk(startFrame: Int64, samples: [Float]) -> AudioSampleChunk {
         let hostTime = AudioConvertNanosToHostTime(
             UInt64(Double(startFrame) * 1_000_000_000 / AudioConstants.sampleRate)
