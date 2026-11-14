@@ -74,7 +74,6 @@ struct ContentView: View {
     @State private var dismissedNameSuggestionQuery: String?
     @State private var highlightedNameSuggestion: String?
     @State private var recordingNameHasBeenEdited = false
-    @State private var isApplyingNameSuggestion = false
     @State private var recordingNameFieldFrame = CGRect.zero
     @State private var recordingNameDropdownFrame = CGRect.zero
     // Stored outside @State to avoid MainActor-isolation issues in NotificationCenter closures
@@ -113,7 +112,13 @@ struct ContentView: View {
                 }
                 presentPostRecordingTranscription()
             }
-            .onChange(of: manager.state) { _, state in
+            .onChange(of: manager.state) { oldState, state in
+                if (oldState == .recording || oldState == .paused) && state == .buffering {
+                    recordingNameHasBeenEdited = false
+                    dismissedNameSuggestionQuery = nil
+                    highlightedNameSuggestion = nil
+                    nameSuggestionListHovered = false
+                }
                 guard state == .recording else { return }
                 postRecordingTranscriptionTarget = nil
                 if showPostRecordingTranscriptionPopover {
@@ -798,6 +803,23 @@ struct ContentView: View {
         manager.nameSuggestions(for: manager.recordingName)
     }
 
+    private var recordingNameInput: Binding<String> {
+        let manager = manager
+        let recordingNameHasBeenEdited = $recordingNameHasBeenEdited
+        let dismissedNameSuggestionQuery = $dismissedNameSuggestionQuery
+        return Binding(
+            get: { [manager] in manager.recordingName },
+            set: { [manager, recordingNameHasBeenEdited, dismissedNameSuggestionQuery] newValue in
+                guard newValue != manager.recordingName else { return }
+                recordingNameHasBeenEdited.wrappedValue = true
+                if dismissedNameSuggestionQuery.wrappedValue != newValue {
+                    dismissedNameSuggestionQuery.wrappedValue = nil
+                }
+                manager.recordingName = newValue
+            }
+        )
+    }
+
     private var shouldShowNameSuggestionDropdown: Bool {
         recordingNameHasBeenEdited
             && (recordingNameFieldFocused || nameSuggestionListHovered)
@@ -807,7 +829,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private var nameField: some View {
-        TextField("Name this recording\u{2026}", text: $manager.recordingName)
+        TextField("Name this recording\u{2026}", text: recordingNameInput)
             .textFieldStyle(.plain)
             .font(.caption)
             .padding(.horizontal, 4)
@@ -831,15 +853,7 @@ struct ContentView: View {
                     highlightedNameSuggestion = nil
                 }
             }
-            .onChange(of: manager.recordingName) { _, newValue in
-                if isApplyingNameSuggestion {
-                    isApplyingNameSuggestion = false
-                } else {
-                    recordingNameHasBeenEdited = true
-                    if dismissedNameSuggestionQuery != newValue {
-                        dismissedNameSuggestionQuery = nil
-                    }
-                }
+            .onChange(of: manager.recordingName) { _, _ in
                 updateHighlightedNameSuggestion()
             }
             .onKeyPress(.upArrow) {
@@ -897,7 +911,6 @@ struct ContentView: View {
     }
 
     private func selectNameSuggestion(_ suggestion: String) {
-        isApplyingNameSuggestion = true
         dismissedNameSuggestionQuery = suggestion
         highlightedNameSuggestion = nil
         manager.recordingName = suggestion
