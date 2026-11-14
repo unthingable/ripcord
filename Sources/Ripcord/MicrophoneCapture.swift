@@ -58,10 +58,12 @@ final class MicrophoneCapture: @unchecked Sendable {
     private var currentDeviceID: AudioDeviceID?
     private var restartWorkItem: DispatchWorkItem?
     private var restartSuppressed = false
+    private var pendingDeviceChangeReasons = Set<String>()
 
     // Device change listeners
     private var deviceAliveListener: AudioObjectPropertyListenerBlock?
     private var defaultInputListener: AudioObjectPropertyListenerBlock?
+    private var devicePropertyListeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     private var listeningDeviceID: AudioDeviceID = 0
 
     // Resampling (when device rate != 48 kHz). Resampler always operates on
@@ -238,6 +240,7 @@ final class MicrophoneCapture: @unchecked Sendable {
             let wasRunning = stateLock.withLock {
                 restartWorkItem?.cancel()
                 restartWorkItem = nil
+                pendingDeviceChangeReasons.removeAll()
                 guard _isRunning else { return false }
                 _isRunning = false
                 restartSuppressed = false
@@ -948,6 +951,38 @@ final class MicrophoneCapture: @unchecked Sendable {
 
         AudioObjectAddPropertyListenerBlock(deviceID, &aliveAddress, audioQueue, aliveBlock)
 
+        // Bluetooth input can keep its device ID and report successful render
+        // callbacks after its underlying stream has been reconfigured or stopped.
+        // Listen for CoreAudio's explicit configuration and abnormal-stop signals
+        // so those cases use the same debounced restart path as device changes.
+        let watchedProperties: [(AudioObjectPropertySelector, AudioObjectPropertyScope, String)] = [
+            (kAudioDevicePropertyDeviceHasChanged, kAudioObjectPropertyScopeGlobal, "device configuration changed"),
+            (kAudioDevicePropertyIOStoppedAbnormally, kAudioObjectPropertyScopeGlobal, "input IO stopped abnormally"),
+            (kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, "device transport changed"),
+            (kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, "nominal sample rate changed"),
+            (kAudioDevicePropertyStreams, kAudioDevicePropertyScopeInput, "input streams changed"),
+            (kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyScopeInput, "input stream configuration changed")
+        ]
+        var registeredPropertyListeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+        for (selector, scope, reason) in watchedProperties {
+            var address = AudioObjectPropertyAddress(
+                mSelector: selector,
+                mScope: scope,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            guard AudioObjectHasProperty(deviceID, &address) else { continue }
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.handleDeviceChange(reason: reason)
+            }
+            let status = AudioObjectAddPropertyListenerBlock(deviceID, &address, audioQueue, block)
+            if status == noErr {
+                registeredPropertyListeners.append((address, block))
+            } else {
+                logger.error("Mic property listener registration failed for selector \(selector): \(status)")
+            }
+        }
+        stateLock.withLock { devicePropertyListeners = registeredPropertyListeners }
+
         // When using the system default, also listen for the default changing
         if !pinned {
             var defaultAddress = AudioObjectPropertyAddress(
@@ -968,12 +1003,13 @@ final class MicrophoneCapture: @unchecked Sendable {
     }
 
     private func removeDeviceListeners() {
-        let (aliveBlock, defaultBlock, devID) = stateLock.withLock {
+        let (aliveBlock, defaultBlock, propertyListeners, devID) = stateLock.withLock {
             defer {
                 deviceAliveListener = nil
                 defaultInputListener = nil
+                devicePropertyListeners = []
             }
-            return (deviceAliveListener, defaultInputListener, listeningDeviceID)
+            return (deviceAliveListener, defaultInputListener, devicePropertyListeners, listeningDeviceID)
         }
 
         if let aliveBlock {
@@ -983,6 +1019,11 @@ final class MicrophoneCapture: @unchecked Sendable {
                 mElement: kAudioObjectPropertyElementMain
             )
             AudioObjectRemovePropertyListenerBlock(devID, &address, audioQueue, aliveBlock)
+        }
+
+        for (registeredAddress, block) in propertyListeners {
+            var address = registeredAddress
+            AudioObjectRemovePropertyListenerBlock(devID, &address, audioQueue, block)
         }
 
         if let defaultBlock {
@@ -998,8 +1039,6 @@ final class MicrophoneCapture: @unchecked Sendable {
     }
 
     private func handleDeviceChange(reason: String) {
-        logger.error("Device change (\(reason)), scheduling restart")
-
         // Debounce: reset the 2s timer on every event. The AUHAL keeps
         // running during the storm (render errors are harmless) so we
         // don't churn coreaudiod with stop/start cycles that block other
@@ -1009,6 +1048,7 @@ final class MicrophoneCapture: @unchecked Sendable {
             self?.performDebouncedRestart()
         }
         stateLock.withLock {
+            pendingDeviceChangeReasons.insert(reason)
             restartWorkItem?.cancel()
             restartWorkItem = work
         }
@@ -1018,13 +1058,20 @@ final class MicrophoneCapture: @unchecked Sendable {
     private static let maxRestartAttempts = 5
 
     private func performDebouncedRestart(attempt: Int = 1) {
-        let (isRunning, suppressed, savedDeviceID) = stateLock.withLock {
-            (_isRunning, restartSuppressed, currentDeviceID)
+        let (isRunning, suppressed, savedDeviceID, deviceID, reasons) = stateLock.withLock {
+            let reasons = pendingDeviceChangeReasons.sorted().joined(separator: ", ")
+            pendingDeviceChangeReasons.removeAll()
+            return (_isRunning, restartSuppressed, currentDeviceID, listeningDeviceID, reasons)
         }
         guard isRunning else { return }
         if suppressed {
-            logger.error("Mic restart suppressed, skipping independent restart")
+            logger.error("Mic restart suppressed, skipping independent restart after: \(reasons, privacy: .public)")
             return
+        }
+
+        if !reasons.isEmpty {
+            logger.error("Mic input device \(deviceID) changed (\(reasons, privacy: .public)); sampling device state before restart")
+            Self.logDeviceDiagnostics(deviceID: deviceID)
         }
 
         // Keep _isRunning = true throughout the restart so stop() always
@@ -1235,6 +1282,30 @@ final class MicrophoneCapture: @unchecked Sendable {
     /// Query device properties directly (bypassing AUHAL) to compare against
     /// what AUHAL reports. Useful for debugging silent / non-rendering devices.
     private static func logDeviceDiagnostics(deviceID: AudioDeviceID) {
+        var transportType: UInt32 = 0
+        var transportSize = UInt32(MemoryLayout<UInt32>.size)
+        var transportAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let transportStatus = AudioObjectGetPropertyData(
+            deviceID, &transportAddress, 0, nil, &transportSize, &transportType
+        )
+        logger.error("Device \(deviceID) transport: \(transportType) (status=\(transportStatus))")
+
+        var isAlive: UInt32 = 0
+        var aliveSize = UInt32(MemoryLayout<UInt32>.size)
+        var aliveAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let aliveStatus = AudioObjectGetPropertyData(
+            deviceID, &aliveAddress, 0, nil, &aliveSize, &isAlive
+        )
+        logger.error("Device \(deviceID) alive: \(isAlive) (status=\(aliveStatus))")
+
         // Nominal sample rate (from the device itself)
         var nominalRate: Float64 = 0
         var rateSize = UInt32(MemoryLayout<Float64>.size)
