@@ -30,29 +30,44 @@ public enum AudioPreprocessor {
 
     static func hasMeaningfulSignal(
         in url: URL,
+        startTime: Double? = nil,
+        endTime: Double? = nil,
         minimumRMS: Float = 0.003,
         minimumPeak: Float = 0.01
     ) async throws -> Bool {
         let input = try AVAudioFile(forReading: url)
         let format = input.processingFormat
+        let sampleRate = format.sampleRate
+        let duration = Double(input.length) / sampleRate
+        let rangeStart = max(0, startTime ?? 0)
+        let rangeEnd = min(duration, endTime ?? duration)
+        guard rangeStart < rangeEnd else { return false }
+
+        let startFrame = min(input.length, AVAudioFramePosition(rangeStart * sampleRate))
+        let endFrame = min(input.length, AVAudioFramePosition(rangeEnd * sampleRate))
+        guard startFrame < endFrame else { return false }
+        input.framePosition = startFrame
+
         let capacity: AVAudioFrameCount = 4_000 // 250 ms at 16 kHz
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity),
               let channels = buffer.floatChannelData else { return false }
 
-        while input.framePosition < input.length {
+        while input.framePosition < endFrame {
             try Task.checkCancellation()
-            try input.read(into: buffer, frameCount: capacity)
+            let remainingFrames = endFrame - input.framePosition
+            let frameCount = AVAudioFrameCount(min(Int64(capacity), remainingFrames))
+            try input.read(into: buffer, frameCount: frameCount)
             guard buffer.frameLength > 0 else { break }
 
-            let frameCount = Int(buffer.frameLength)
+            let framesRead = Int(buffer.frameLength)
             var sumSquares: Double = 0
             var peak: Float = 0
-            for frame in 0..<frameCount {
+            for frame in 0..<framesRead {
                 let sample = channels[0][frame]
                 sumSquares += Double(sample * sample)
                 peak = max(peak, abs(sample))
             }
-            let rms = Float(sqrt(sumSquares / Double(frameCount)))
+            let rms = Float(sqrt(sumSquares / Double(framesRead)))
             if rms >= minimumRMS && peak >= minimumPeak { return true }
         }
         return false

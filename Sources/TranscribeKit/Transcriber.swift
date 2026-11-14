@@ -289,6 +289,7 @@ public final class Transcriber: @unchecked Sendable {
         endTime: Double?
     ) async throws -> DiarizationResult {
         var localResult: DiarizationResult?
+        var microphoneChannelHadVerifiedSpeech = false
         do {
             let localAudio = try await AudioPreprocessor.prepareAudio(
                 from: sourceURL,
@@ -302,7 +303,33 @@ public final class Transcriber: @unchecked Sendable {
             if try await AudioPreprocessor.hasMeaningfulSignal(in: localAudio.url) {
                 var localConfig = config
                 localConfig.speakerCount = .exactly(1)
-                localResult = try await diarizeOffline(fileURL: localAudio.url, config: localConfig)
+                localConfig.minSegmentDuration = min(config.minSegmentDuration ?? 0.5, 0.15)
+                let detectedLocal = try await diarizeOffline(fileURL: localAudio.url, config: localConfig)
+
+                var signalVerifiedSegments: [TimedSpeakerSegment] = []
+                for segment in detectedLocal.segments {
+                    let hasSignal = try await AudioPreprocessor.hasMeaningfulSignal(
+                        in: localAudio.url,
+                        startTime: Double(segment.startTimeSeconds),
+                        endTime: Double(segment.endTimeSeconds)
+                    )
+                    if hasSignal {
+                        signalVerifiedSegments.append(segment)
+                    }
+                }
+                microphoneChannelHadVerifiedSpeech = !signalVerifiedSegments.isEmpty
+
+                if signalVerifiedSegments.count != detectedLocal.segments.count {
+                    os_log(.info,
+                           "Split-channel microphone signal filter: retained %d/%d segments",
+                           signalVerifiedSegments.count, detectedLocal.segments.count)
+                }
+                if !signalVerifiedSegments.isEmpty {
+                    localResult = DiarizationResult(
+                        segments: signalVerifiedSegments,
+                        speakerDatabase: detectedLocal.speakerDatabase
+                    )
+                }
             }
         } catch is CancellationError {
             throw CancellationError()
@@ -312,7 +339,7 @@ public final class Transcriber: @unchecked Sendable {
         }
 
         var systemConfig = config
-        if let localResult, !localResult.segments.isEmpty {
+        if microphoneChannelHadVerifiedSpeech {
             switch config.speakerCount {
             case .auto:
                 break
