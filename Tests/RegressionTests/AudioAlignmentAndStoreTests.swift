@@ -304,6 +304,144 @@ final class AudioAlignmentAndStoreTests: XCTestCase {
         XCTAssertEqual(timeline.pauseEdit?.in, 200)
     }
 
+    func testPauseEditCannotChangeAudioAlreadyCommittedWhilePanelWasHidden() {
+        var timeline = RecordingSelectionTimeline()
+        timeline.start(with: CaptureFrameRange(0, 100))
+        timeline.pause(at: 100)
+        timeline.updatePause(out: 80, in: 150, now: 200, visible: CaptureFrameRange(0, 200))
+
+        // The writer has already emitted or skipped all frames through 175.
+        timeline.updatePause(out: 190, in: 190, now: 250,
+                             visible: CaptureFrameRange(100, 250), committedThrough: 175)
+        XCTAssertEqual(timeline.selectedRanges(at: 250),
+                       [CaptureFrameRange(0, 80), CaptureFrameRange(150, 250)])
+    }
+
+    func testPausePickupIsClampedToCommittedCursor() {
+        var timeline = RecordingSelectionTimeline()
+        timeline.start(with: CaptureFrameRange(0, 100))
+        timeline.pause(at: 100)
+        timeline.advancePaused(to: 250)
+
+        timeline.updatePause(in: 120, now: 250, visible: CaptureFrameRange(100, 250),
+                             committedThrough: 175)
+        XCTAssertEqual(timeline.selectedRanges(at: 250),
+                       [CaptureFrameRange(0, 100), CaptureFrameRange(175, 250)])
+    }
+
+    func testPauseEditDoesNotMoveBehindCursorWhenCaptureEndpointRegresses() {
+        var timeline = RecordingSelectionTimeline()
+        timeline.start(with: CaptureFrameRange(0, 100))
+        timeline.pause(at: 100)
+        timeline.updatePause(in: 220, now: 250, visible: CaptureFrameRange(0, 250))
+        timeline.updatePause(in: 170, now: 170, visible: CaptureFrameRange(0, 170),
+                             committedThrough: 180)
+        XCTAssertEqual(timeline.pauseEdit?.in, 220)
+    }
+
+    func testStopClipsSelectionToTheSameEndpointAsTheWriter() {
+        var timeline = RecordingSelectionTimeline()
+        timeline.start(with: CaptureFrameRange(100, 150))
+        timeline.extendLive(to: 200)
+        timeline.stop(at: 180)
+        XCTAssertEqual(timeline.outputSpans(at: 180),
+                       [SourceOutputSpan(source: CaptureFrameRange(100, 180), outputStart: 0)])
+        XCTAssertEqual(timeline.selectedSlices(from: 100, to: 180, at: 180),
+                       [CaptureFrameRange(100, 180)])
+    }
+
+    func testFirstBatchRebasesEmptyRecordingBeforeStop() {
+        var timeline = RecordingSelectionTimeline()
+        timeline.start(with: CaptureFrameRange(0, 0))
+        timeline.rebaseEmptyLive(at: 1000)
+        timeline.extendLive(to: 1010)
+        timeline.stop(at: 1010)
+        XCTAssertEqual(timeline.outputSpans(at: 1010),
+                       [SourceOutputSpan(source: CaptureFrameRange(1000, 1010), outputStart: 0)])
+        XCTAssertEqual(timeline.selectedSlices(from: 1000, to: 1010, at: 1010),
+                       [CaptureFrameRange(1000, 1010)])
+    }
+
+    func testStaleEditRangeIsLimitedToFrozenSamples() {
+        XCTAssertNil(retainedEditRange(displayed: CaptureFrameRange(0, 100),
+                                      system: CaptureFrameRange(110, 210), mic: CaptureFrameRange(0, 0),
+                                      systemEnabled: true, micEnabled: false, micAdvanceFrames: 0))
+        XCTAssertEqual(retainedEditRange(displayed: CaptureFrameRange(0, 150),
+                                         system: CaptureFrameRange(100, 200), mic: CaptureFrameRange(120, 220),
+                                         systemEnabled: true, micEnabled: true, micAdvanceFrames: 10),
+                       CaptureFrameRange(110, 150))
+    }
+
+    func testPauseClipsLeadingSourceToPauseBoundary() {
+        var timeline = RecordingSelectionTimeline()
+        timeline.start(with: CaptureFrameRange(0, 100))
+        timeline.extendLive(to: 200)
+        timeline.pause(at: 150)
+        XCTAssertEqual(timeline.pauseEdit?.out, 150)
+        XCTAssertEqual(timeline.pauseEdit?.in, 150)
+        XCTAssertEqual(timeline.selectedRanges(at: 150), [CaptureFrameRange(0, 150)])
+    }
+
+    func testResumeAtCommittedBoundaryPreservesAlreadyWrittenPickup() {
+        var timeline = RecordingSelectionTimeline()
+        timeline.start(with: CaptureFrameRange(0, 100))
+        timeline.pause(at: 100)
+        timeline.updatePause(in: 140, now: 200, visible: CaptureFrameRange(0, 200))
+        let committed: CaptureFrame = 170
+        let regressedEndpoint: CaptureFrame = 160
+        timeline.resume(at: max(regressedEndpoint, committed))
+        timeline.extendLive(to: 220)
+        timeline.stop(at: 220)
+        XCTAssertEqual(timeline.selectedRanges(at: 220),
+                       [CaptureFrameRange(0, 100), CaptureFrameRange(140, 220)])
+        XCTAssertEqual(timeline.selectedSlices(from: committed, to: 220, at: 220),
+                       [CaptureFrameRange(170, 220)])
+    }
+
+    func testLatePausedChunkCannotMoveResumedSelectionBackwards() {
+        var timeline = RecordingSelectionTimeline()
+        timeline.start(with: CaptureFrameRange(0, 0))
+        timeline.rebaseEmptyLive(at: 100)
+        timeline.pause(at: 100)
+        timeline.resume(at: 200)
+        timeline.rebaseEmptyLive(at: 150)
+        timeline.extendLive(to: 220)
+        timeline.stop(at: 220)
+        XCTAssertEqual(timeline.selectedRanges(at: 220), [CaptureFrameRange(200, 220)])
+    }
+
+    func testChunkCrossingResumeBoundaryKeepsOnlyPostResumeFrames() {
+        let samples = (0..<10).flatMap { [Float($0), Float($0)] }
+        let captured = chunk(startFrame: 100, samples: samples)
+        let trimmed = captured.trimming(before: 105)
+        XCTAssertEqual(trimmed?.startFrame, 105)
+        XCTAssertEqual(trimmed?.samples, Array(samples.dropFirst(10)))
+        XCTAssertNil(captured.trimming(before: 110))
+    }
+
+    func testChunkCrossingStopBoundaryKeepsOnlyEarlierFrames() {
+        let samples = (0..<10).flatMap { [Float($0), Float($0)] }
+        let captured = chunk(startFrame: 100, samples: samples)
+        let trimmed = captured.trimming(after: 105)
+        XCTAssertEqual(trimmed?.startFrame, 100)
+        XCTAssertEqual(trimmed?.samples, Array(samples.prefix(10)))
+        XCTAssertNil(captured.trimming(after: 100))
+    }
+
+    func testResamplerOnlyCoalescesOneFrameForContinuousNativeInput() {
+        let current = chunk(startFrame: 101, samples: [1, 1]).timing
+        let expected = chunk(startFrame: 100, samples: [1, 1]).timing.hostTime
+        XCTAssertEqual(current.coalescingResampledStart(expectedHostTime: expected, nativeContiguous: true).hostFramePosition, 100)
+        XCTAssertEqual(current.coalescingResampledStart(expectedHostTime: expected, nativeContiguous: false).hostFramePosition, 101)
+    }
+
+    func testEditExtensionMustBeFullyRetained() {
+        let recording = descriptor(spans: [SourceOutputSpan(source: CaptureFrameRange(100, 200), outputStart: 0)])
+        let gap = FinalizedBoundaryEditPlan(selection: CaptureFrameRange(100, 240), descriptor: recording)
+        XCTAssertFalse(gap.extensionsAreRetained(in: CaptureFrameRange(210, 250)))
+        XCTAssertTrue(gap.extensionsAreRetained(in: CaptureFrameRange(190, 250)))
+    }
+
     func testFinalizedEditPlanComposesFrozenExtensionsAndEDLCrop() {
         let descriptor = descriptor(
             spans: [

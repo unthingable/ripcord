@@ -3,6 +3,7 @@ import AudioToolbox
 import AudioUnit
 @preconcurrency import AVFoundation
 import os.log
+import os.lock
 
 private let logger = Logger(subsystem: "com.vibe.ripcord", category: "MicCapture")
 
@@ -80,22 +81,11 @@ final class MicrophoneCapture: @unchecked Sendable {
     // heap allocations on the real-time audio thread).
     // renderBuffer: device-native channels interleaved, native sample rate
     // extractedBuffer: stereo interleaved, native sample rate (after channel selection)
-    // resampleOutputBuffer: stereo interleaved, 48 kHz (after resampling)
     private var renderBuffer = [Float](repeating: 0, count: 8192)
     private var extractedBuffer = [Float](repeating: 0, count: 16384)
-    private var resampleOutputBuffer = [Float](repeating: 0, count: 16384)
-
-    // Streaming linear resampler state for devices whose native sample rate is
-    // not 48 kHz. This avoids per-callback AudioConverter buffering semantics
-    // on the CoreAudio IO thread; phase carries across callbacks so the output
-    // stream remains continuous.
-    private var resamplerActive = false
-    private var resampleStep: Double = 1.0
-    private var resamplePhase: Double = 0
-    private var hasPreviousResampleFrame = false
-    private var previousResampleL: Float = 0
-    private var previousResampleR: Float = 0
+    private var resampler: Resampler?
     private var lastOutputEndHostTime: UInt64?
+    private var clockCorrection = ClockDriftCorrector()
 
     // Captured at start() so the IO callback avoids a data race on onSamples.
     // Emitted samples are always stereo-interleaved at 48 kHz.
@@ -109,6 +99,7 @@ final class MicrophoneCapture: @unchecked Sendable {
     // exact device-native samples seen by Ripcord before channel selection, gain,
     // resampling, mixing, or encoding.
     private let nativeDebugQueue = DispatchQueue(label: "com.vibe.ripcord.micCapture.nativeDebug")
+    private var nativeDebugCaptureLock = os_unfair_lock_s()
     private var nativeDebugHandoff: AudioSampleHandoff?
     private var nativeDebugTimer: DispatchSourceTimer?
     private var nativeDebugFile: ExtAudioFileRef?
@@ -141,7 +132,7 @@ final class MicrophoneCapture: @unchecked Sendable {
             kAudioFileWAVEType,
             &fileFormat,
             nil,
-            AudioFileFlags.eraseFile.rawValue,
+            0,
             &ref
         )
         guard createStatus == noErr, let ref else { throw DeviceError.osFailed(createStatus) }
@@ -157,6 +148,8 @@ final class MicrophoneCapture: @unchecked Sendable {
             throw DeviceError.osFailed(setStatus)
         }
 
+        os_unfair_lock_lock(&nativeDebugCaptureLock)
+        defer { os_unfair_lock_unlock(&nativeDebugCaptureLock) }
         nativeDebugQueue.sync {
             nativeDebugFile = ref
             nativeDebugChannels = channels
@@ -175,6 +168,10 @@ final class MicrophoneCapture: @unchecked Sendable {
     }
 
     func stopNativeDebugRecording() {
+        // The real-time callback uses trylock and drops diagnostic samples
+        // while the tap is being closed; it never waits on the file queue.
+        os_unfair_lock_lock(&nativeDebugCaptureLock)
+        defer { os_unfair_lock_unlock(&nativeDebugCaptureLock) }
         nativeDebugQueue.sync {
             flushNativeDebugSamples()
             nativeDebugTimer?.cancel()
@@ -219,6 +216,7 @@ final class MicrophoneCapture: @unchecked Sendable {
     /// before calling this.
     private func startCapture() throws {
         lastOutputEndHostTime = nil
+        clockCorrection = ClockDriftCorrector()
         let deviceID = stateLock.withLock { currentDeviceID }
 
         let effectiveDeviceID: AudioDeviceID
@@ -287,6 +285,7 @@ final class MicrophoneCapture: @unchecked Sendable {
         // will hand us.
         let inputFormat = try Self.readDeviceInputFormat(deviceID: deviceID)
         let rate = inputFormat.mSampleRate
+        guard rate.isFinite && rate > 0 else { throw DeviceError.formatNotReady }
         let channels = Int(inputFormat.mChannelsPerFrame)
         deviceSampleRate = rate
         deviceChannelCount = channels
@@ -300,14 +299,7 @@ final class MicrophoneCapture: @unchecked Sendable {
         // differs from our target. Channel projection happens in extractToStereo
         // before resampling, so the resampler is always stereo regardless of
         // device channel count.
-        resetResampler()
-        if rate != AudioConstants.sampleRate {
-            do {
-                try setupResampler(sourceSampleRate: rate)
-            } catch {
-                throw error
-            }
-        }
+        resampler = rate == AudioConstants.sampleRate ? nil : Resampler(sourceRate: rate)
 
         renderErrorCount = 0
         renderSuccessCount = 0
@@ -344,7 +336,7 @@ final class MicrophoneCapture: @unchecked Sendable {
             stateLock.withLock {
                 self.ioProcID = nil
                 self.ioProcDevice = 0
-                self.resetResampler()
+                self.resampler = nil
             }
             AudioDeviceDestroyIOProcID(deviceID, procID)
             throw DeviceError.osFailed(startStatus)
@@ -552,7 +544,7 @@ final class MicrophoneCapture: @unchecked Sendable {
         }
         bufferList?.unsafeMutablePointer.deallocate()
 
-        stateLock.withLock { resetResampler() }
+        stateLock.withLock { resampler = nil }
     }
 
     // MARK: - IO Proc Callback
@@ -635,9 +627,7 @@ final class MicrophoneCapture: @unchecked Sendable {
             }
         }
 
-        let timing = AudioSampleTiming.from(
-            inputTime, sampleRate: deviceSampleRate, fallbackHostTime: lastOutputEndHostTime)
-        processNativeInput(frameCount: frameCount, nativeChannels: nativeChannels, source: "IOProc", timing: timing)
+        processNativeInput(frameCount: frameCount, nativeChannels: nativeChannels, source: "IOProc", inputTime: inputTime)
     }
 
     func handleAUHALInput(
@@ -684,19 +674,20 @@ final class MicrophoneCapture: @unchecked Sendable {
             }
         }
 
-        let timing = AudioSampleTiming.from(
-            timeStamp.pointee, sampleRate: deviceSampleRate, fallbackHostTime: lastOutputEndHostTime)
-        processNativeInput(frameCount: frames, nativeChannels: nativeChannels, source: "AUHAL", timing: timing)
+        processNativeInput(frameCount: frames, nativeChannels: nativeChannels, source: "AUHAL", inputTime: timeStamp.pointee)
         return noErr
     }
 
-    private func processNativeInput(frameCount: Int, nativeChannels: Int, source: String, timing: AudioSampleTiming) {
+    private func processNativeInput(frameCount: Int, nativeChannels: Int, source: String, inputTime: AudioTimeStamp) {
         let nativeBufferSize = frameCount * nativeChannels
 
-        if let nativeDebugHandoff {
-            renderBuffer.withUnsafeBufferPointer { ptr in
-                nativeDebugHandoff.write(UnsafeBufferPointer(start: ptr.baseAddress, count: nativeBufferSize))
+        if os_unfair_lock_trylock(&nativeDebugCaptureLock) {
+            if let nativeDebugHandoff {
+                renderBuffer.withUnsafeBufferPointer { ptr in
+                    nativeDebugHandoff.write(UnsafeBufferPointer(start: ptr.baseAddress, count: nativeBufferSize))
+                }
             }
+            os_unfair_lock_unlock(&nativeDebugCaptureLock)
         }
 
         // Project native channels onto stereo per the user's channel mode.
@@ -730,38 +721,18 @@ final class MicrophoneCapture: @unchecked Sendable {
             logger.error("\(source, privacy: .public) OK #\(self.renderSuccessCount) frames=\(frameCount) nativeCh=\(nativeChannels) raw_rms=\(rawRms) raw_peak=\(rawPeak) ext_rms=\(rms) ext_peak=\(peak)")
         }
 
-        if resamplerActive {
-            if let resampledCount = resample(frameCount: frameCount) {
-                let outTiming = AudioSampleTiming(
-                    hostTime: timing.hostTime,
-                    sampleTime: timing.sampleTime,
-                    sampleRate: AudioConstants.sampleRate,
-                    channelsPerFrame: CircularAudioBuffer.channelsPerFrame
-                )
-                resampleOutputBuffer.withUnsafeBufferPointer { ptr in
-                    capturedCallback?(UnsafeBufferPointer(start: ptr.baseAddress, count: resampledCount), outTiming)
-                }
-                updateLastOutputEnd(from: outTiming, sampleCount: resampledCount)
+        let callback = capturedCallback
+        extractedBuffer.withUnsafeBufferPointer { ptr in
+            let stereo = UnsafeBufferPointer(start: ptr.baseAddress, count: stereoSize)
+            if resampler != nil {
+                resampler?.process(stereo, inputTime: inputTime, callback: callback)
+            } else {
+                let timing = AudioSampleTiming.from(
+                    inputTime, sampleRate: AudioConstants.sampleRate, fallbackHostTime: lastOutputEndHostTime)
+                clockCorrection.process(stereo, timing: timing, callback: callback)
+                lastOutputEndHostTime = timing.endHostTime(frameCount: frameCount)
             }
-        } else {
-            let outTiming = AudioSampleTiming(
-                hostTime: timing.hostTime,
-                sampleTime: timing.sampleTime,
-                sampleRate: AudioConstants.sampleRate,
-                channelsPerFrame: CircularAudioBuffer.channelsPerFrame
-            )
-            extractedBuffer.withUnsafeBufferPointer { ptr in
-                capturedCallback?(UnsafeBufferPointer(start: ptr.baseAddress, count: stereoSize), outTiming)
-            }
-            updateLastOutputEnd(from: outTiming, sampleCount: stereoSize)
         }
-    }
-
-    private func updateLastOutputEnd(from timing: AudioSampleTiming, sampleCount: Int) {
-        let frames = sampleCount / CircularAudioBuffer.channelsPerFrame
-        let nanos = AudioConvertHostTimeToNanos(timing.hostTime)
-            + UInt64(Double(frames) * 1_000_000_000.0 / AudioConstants.sampleRate)
-        lastOutputEndHostTime = AudioConvertNanosToHostTime(nanos)
     }
 
     /// Project the device-native interleaved frames in `renderBuffer` onto the
@@ -829,79 +800,58 @@ final class MicrophoneCapture: @unchecked Sendable {
         )
     }
 
-    private func resetResampler() {
-        resamplerActive = false
-        resampleStep = 1.0
-        resamplePhase = 0
-        hasPreviousResampleFrame = false
-        previousResampleL = 0
-        previousResampleR = 0
-    }
+    /// Streaming linear interpolation of stereo-interleaved native input.
+    struct Resampler {
+        private let step: Double
+        private var timeline: CaptureResamplerTimeline
+        private let clockCorrection = ClockDriftCorrector()
+        private var phase: Double = 0
+        private var previousL: Float = 0
+        private var previousR: Float = 0
+        private var output = [Float](repeating: 0, count: 16384)
 
-    private func setupResampler(sourceSampleRate: Double) throws {
-        guard sourceSampleRate > 0 else { throw DeviceError.formatNotReady }
-        resamplerActive = true
-        resampleStep = sourceSampleRate / AudioConstants.sampleRate
-        resamplePhase = 0
-        hasPreviousResampleFrame = false
-    }
-
-    /// Resample stereo-interleaved samples in `extractedBuffer` (frameCount
-    /// frames at deviceSampleRate) to 48 kHz. Returns stereo-interleaved
-    /// samples (frame count varies with ratio).
-    private func resample(frameCount: Int) -> Int? {
-        guard resamplerActive, frameCount > 1, resampleStep > 0 else { return nil }
-
-        if resamplePhase < 0, !hasPreviousResampleFrame {
-            resamplePhase = 0
+        init(sourceRate: Double) {
+            step = sourceRate / AudioConstants.sampleRate
+            timeline = CaptureResamplerTimeline(sourceRate: sourceRate)
         }
 
-        let maxOutputFrames = Int(ceil((Double(frameCount) + 1.0) / resampleStep)) + 2
-        let outputBufferSize = maxOutputFrames * 2
-        if resampleOutputBuffer.count < outputBufferSize {
-            logger.error("resampleOutputBuffer too small (\(self.resampleOutputBuffer.count) < \(outputBufferSize)) — reallocating on IO thread")
-            resampleOutputBuffer = [Float](repeating: 0, count: outputBufferSize)
-        }
+        mutating func process(
+            _ input: UnsafeBufferPointer<Float>,
+            inputTime: AudioTimeStamp,
+            callback: ((UnsafeBufferPointer<Float>, AudioSampleTiming) -> Void)?
+        ) {
+            let frameCount = input.count / 2
+            guard frameCount > 0 else { return }
+            if timeline.beginInput(inputTime, frameCount: frameCount) { phase = 0 }
 
-        var outFrame = 0
-        while resamplePhase < Double(frameCount - 1), outFrame < maxOutputFrames {
-            let srcIndex = Int(floor(resamplePhase))
-            let frac = Float(resamplePhase - Double(srcIndex))
-
-            let l0: Float
-            let r0: Float
-            let l1: Float
-            let r1: Float
-
-            if srcIndex < 0 {
-                l0 = previousResampleL
-                r0 = previousResampleR
-                l1 = extractedBuffer[0]
-                r1 = extractedBuffer[1]
-            } else {
-                let base0 = srcIndex * 2
-                let base1 = base0 + 2
-                l0 = extractedBuffer[base0]
-                r0 = extractedBuffer[base0 + 1]
-                l1 = extractedBuffer[base1]
-                r1 = extractedBuffer[base1 + 1]
+            let outputCapacity = 2 * max(1, timeline.pendingOutputFrameCount + 1)
+            if output.count < outputCapacity {
+                output = [Float](repeating: 0, count: outputCapacity)
             }
 
-            let outBase = outFrame * 2
-            resampleOutputBuffer[outBase] = l0 + (l1 - l0) * frac
-            resampleOutputBuffer[outBase + 1] = r0 + (r1 - r0) * frac
-            outFrame += 1
-            resamplePhase += resampleStep
+            var emittedFrames = 0
+            while phase < Double(frameCount - 1) {
+                let sourceIndex = Int(floor(phase))
+                let fraction = Float(phase - Double(sourceIndex))
+                let left = sourceIndex < 0 ? previousL : input[sourceIndex * 2]
+                let right = sourceIndex < 0 ? previousR : input[sourceIndex * 2 + 1]
+                let next = (sourceIndex + 1) * 2
+                output[emittedFrames * 2] = left + (input[next] - left) * fraction
+                output[emittedFrames * 2 + 1] = right + (input[next + 1] - right) * fraction
+                emittedFrames += 1
+                phase += step
+            }
+
+            previousL = input[(frameCount - 1) * 2]
+            previousR = input[(frameCount - 1) * 2 + 1]
+            phase -= Double(frameCount)
+
+            guard emittedFrames > 0 else { return }
+            let timing = timeline.emit(frameCount: emittedFrames)
+            output.withUnsafeBufferPointer { ptr in
+                clockCorrection.process(UnsafeBufferPointer(start: ptr.baseAddress, count: emittedFrames * 2), timing: timing, callback: callback)
+            }
         }
-
-        let lastBase = (frameCount - 1) * 2
-        previousResampleL = extractedBuffer[lastBase]
-        previousResampleR = extractedBuffer[lastBase + 1]
-        hasPreviousResampleFrame = true
-        resamplePhase -= Double(frameCount)
-
-        guard outFrame > 0 else { return nil }
-        return outFrame * 2
     }
 
     private func flushNativeDebugSamples() {

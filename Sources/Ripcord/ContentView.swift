@@ -115,9 +115,10 @@ struct ContentView: View {
             .onChange(of: manager.state) { oldState, state in
                 if (oldState == .recording || oldState == .paused) && state == .buffering {
                     recordingNameHasBeenEdited = false
-                    dismissedNameSuggestionQuery = nil
+                    dismissedNameSuggestionQuery = manager.recordingName
                     highlightedNameSuggestion = nil
                     nameSuggestionListHovered = false
+                    recordingNameFieldFocused = false
                 }
                 guard state == .recording else { return }
                 postRecordingTranscriptionTarget = nil
@@ -172,8 +173,7 @@ struct ContentView: View {
                     .allowsHitTesting(
                         !manager.isApplyingLatestRecordingEdit && !manager.isFinalizingRecording
                     )
-                    .onAppear { manager.startWaveformTimer() }
-                    .onDisappear { manager.stopWaveformTimer() }
+                    .onAppear { manager.startWaveformTimer(isVisible: Self.isMenuBarPanelVisible) }
             }
 
             // Recording name field
@@ -305,6 +305,13 @@ struct ContentView: View {
     private var menuBarWindows: [NSWindow] {
         NSApp.windows.filter {
             String(describing: type(of: $0)).contains("MenuBarExtraWindow")
+        }
+    }
+
+    private static func isMenuBarPanelVisible() -> Bool {
+        NSApp.windows.contains {
+            String(describing: type(of: $0)).contains("MenuBarExtraWindow")
+                && $0.isVisible && $0.occlusionState.contains(.visible)
         }
     }
 

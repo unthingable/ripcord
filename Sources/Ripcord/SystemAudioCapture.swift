@@ -22,8 +22,7 @@ final class SystemAudioCapture: @unchecked Sendable {
     private var ioProcID: AudioDeviceIOProcID?
     private var tapFormat: AudioStreamBasicDescription?
 
-    // Resampling state (lazy-initialized if tap sample rate differs from target)
-    private var converter: AudioConverterRef?
+    private var resampler: Resampler?
 
     // Serializes teardown so stop() and restartAfterRouteChange() can't
     // double-destroy the same CoreAudio objects.
@@ -36,12 +35,11 @@ final class SystemAudioCapture: @unchecked Sendable {
 
     // Pre-allocated buffers for handleIOBlock (accessed only on serial queue).
     // stereoBuffer: stereo-interleaved at tap rate (after channel projection)
-    // resampleOutputBuffer: stereo-interleaved at 48 kHz (after resampling)
     private var stereoBuffer = [Float](repeating: 0, count: 16384)
-    private var resampleOutputBuffer = [Float](repeating: 0, count: 16384)
 
     func start() async throws {
         lastOutputEndHostTime = nil
+        clockCorrection = ClockDriftCorrector()
         // Get our own PID and translate to AudioObjectID so we can exclude ourselves
         let myPID = ProcessInfo.processInfo.processIdentifier
         let myObjectID = try translatePIDToProcessObject(myPID)
@@ -105,7 +103,7 @@ final class SystemAudioCapture: @unchecked Sendable {
 
         // Set up resampler if the tap sample rate differs from our target
         if let tapFormat = self.tapFormat, tapFormat.mSampleRate != AudioConstants.sampleRate {
-            try setupResampler(sourceFormat: tapFormat)
+            resampler = try Resampler(sourceRate: tapFormat.mSampleRate)
         }
 
         // Capture the onSamples callback to avoid concurrent access
@@ -164,10 +162,7 @@ final class SystemAudioCapture: @unchecked Sendable {
             tapID = AudioObjectID(kAudioObjectUnknown)
         }
 
-        if let converter {
-            AudioConverterDispose(converter)
-            self.converter = nil
-        }
+        resampler = nil
     }
 
     // MARK: - Route Change Handling
@@ -250,6 +245,7 @@ final class SystemAudioCapture: @unchecked Sendable {
 
     private var ioBlockCount = 0
     private var lastOutputEndHostTime: UInt64?
+    private var clockCorrection = ClockDriftCorrector()
 
     private func handleIOBlock(inputData: UnsafePointer<AudioBufferList>, inputTime: AudioTimeStamp,
                                callback: ((UnsafeBufferPointer<Float>, AudioSampleTiming) -> Void)?) {
@@ -294,33 +290,20 @@ final class SystemAudioCapture: @unchecked Sendable {
                 let a = abs(stereoBuffer[i])
                 if a > peak { peak = a }
             }
-            logger.error("IOBlock #\(self.ioBlockCount) frames=\(frameCount) ch=\(channelCount) peak=\(peak) converter=\(self.converter != nil)")
+            logger.error("IOBlock #\(self.ioBlockCount) frames=\(frameCount) ch=\(channelCount) peak=\(peak) converter=\(self.resampler != nil)")
         }
 
-        let timing = AudioSampleTiming.from(
-            inputTime, sampleRate: AudioConstants.sampleRate,
-            fallbackHostTime: lastOutputEndHostTime)
-
-        if converter != nil {
-            if let resampledCount = resample(frameCount: frameCount) {
-                resampleOutputBuffer.withUnsafeBufferPointer { ptr in
-                    callback?(UnsafeBufferPointer(start: ptr.baseAddress, count: resampledCount), timing)
-                }
-                updateLastOutputEnd(from: timing, sampleCount: resampledCount)
+        stereoBuffer.withUnsafeBufferPointer { ptr in
+            let stereo = UnsafeBufferPointer(start: ptr.baseAddress, count: stereoSize)
+            if let resampler {
+                resampler.process(stereo, inputTime: inputTime, callback: callback)
+            } else {
+                let timing = AudioSampleTiming.from(
+                    inputTime, sampleRate: AudioConstants.sampleRate, fallbackHostTime: lastOutputEndHostTime)
+                clockCorrection.process(stereo, timing: timing, callback: callback)
+                lastOutputEndHostTime = timing.endHostTime(frameCount: frameCount)
             }
-        } else {
-            stereoBuffer.withUnsafeBufferPointer { ptr in
-                callback?(UnsafeBufferPointer(start: ptr.baseAddress, count: stereoSize), timing)
-            }
-            updateLastOutputEnd(from: timing, sampleCount: stereoSize)
         }
-    }
-
-    private func updateLastOutputEnd(from timing: AudioSampleTiming, sampleCount: Int) {
-        let frames = sampleCount / CircularAudioBuffer.channelsPerFrame
-        let nanos = AudioConvertHostTimeToNanos(timing.hostTime)
-            + UInt64(Double(frames) * 1_000_000_000.0 / AudioConstants.sampleRate)
-        lastOutputEndHostTime = AudioConvertNanosToHostTime(nanos)
     }
 
     // MARK: - Resampling
@@ -339,94 +322,106 @@ final class SystemAudioCapture: @unchecked Sendable {
         )
     }
 
-    private func setupResampler(sourceFormat: AudioStreamBasicDescription) throws {
-        var inputFormat = Self.stereoFloat32InterleavedASBD(sampleRate: sourceFormat.mSampleRate)
-        var outputFormat = Self.stereoFloat32InterleavedASBD(sampleRate: AudioConstants.sampleRate)
+    final class Resampler {
+        // An input callback may return an error with zero packets to indicate
+        // that this input block ended while the stream itself is still open.
+        private static let noMoreInput: OSStatus = 1
+        private static let bytesPerFrame = UInt32(2 * MemoryLayout<Float>.size)
+        private let converter: AudioConverterRef
+        private var timeline: CaptureResamplerTimeline
+        private let clockCorrection = ClockDriftCorrector()
+        private var needsReset = false
+        private var output = [Float](repeating: 0, count: 16384)
 
-        var conv: AudioConverterRef?
-        let err = AudioConverterNew(&inputFormat, &outputFormat, &conv)
-        guard err == noErr, let conv else {
-            throw CaptureError.resamplerFailed(err)
-        }
-        self.converter = conv
-    }
-
-    // Sentinel returned by the converter data proc when all input has been
-    // consumed.  Must not collide with a real OSStatus error.
-    private static let kNoMoreData: OSStatus = 1
-
-    /// Resample stereo-interleaved data in `stereoBuffer` (frameCount frames)
-    /// from the tap's native rate to 48 kHz. Writes output to
-    /// `resampleOutputBuffer`. Returns sample count (stereo), or nil on error.
-    private func resample(frameCount: Int) -> Int? {
-        guard let converter else { return nil }
-        guard let tapFormat, tapFormat.mSampleRate > 0 else { return nil }
-
-        let ratio = AudioConstants.sampleRate / tapFormat.mSampleRate
-        let outputFrameCount = Int(Double(frameCount) * ratio) + 1
-        let outputBufferSize = outputFrameCount * 2
-
-        if resampleOutputBuffer.count < outputBufferSize {
-            resampleOutputBuffer = [Float](repeating: 0, count: outputBufferSize)
+        init(sourceRate: Double) throws {
+            var inputFormat = SystemAudioCapture.stereoFloat32InterleavedASBD(sampleRate: sourceRate)
+            var outputFormat = SystemAudioCapture.stereoFloat32InterleavedASBD(sampleRate: AudioConstants.sampleRate)
+            var converter: AudioConverterRef?
+            let status = AudioConverterNew(&inputFormat, &outputFormat, &converter)
+            guard status == noErr, let converter else { throw CaptureError.resamplerFailed(status) }
+            self.converter = converter
+            // The default normal priming reads ahead to align the first output
+            // sample with the first input sample.
+            timeline = CaptureResamplerTimeline(sourceRate: sourceRate)
         }
 
-        let bytesPerFrame = 2 * MemoryLayout<Float>.size
-        let inputByteSize = frameCount * bytesPerFrame
-        var ioOutputDataPacketSize = UInt32(outputFrameCount)
+        deinit { AudioConverterDispose(converter) }
 
-        let err = stereoBuffer.withUnsafeMutableBytes { inputPtr in
-            resampleOutputBuffer.withUnsafeMutableBytes { outputPtr -> OSStatus in
-                var inputBufList = AudioBufferList(
-                    mNumberBuffers: 1,
-                    mBuffers: AudioBuffer(
-                        mNumberChannels: 2,
-                        mDataByteSize: UInt32(inputByteSize),
-                        mData: inputPtr.baseAddress
-                    )
-                )
+        func process(
+            _ input: UnsafeBufferPointer<Float>,
+            inputTime: AudioTimeStamp,
+            callback: ((UnsafeBufferPointer<Float>, AudioSampleTiming) -> Void)?
+        ) {
+            let frameCount = input.count / 2
+            guard frameCount > 0 else { return }
+            if timeline.beginInput(inputTime, frameCount: frameCount) || needsReset {
+                let status = AudioConverterReset(converter)
+                guard status == noErr else {
+                    conversionFailed(status)
+                    return
+                }
+                needsReset = false
+            }
 
+            // Include any buffered output from earlier callbacks. Request one
+            // extra packet so the converter pulls the entire input block.
+            let capacity = max(1, timeline.pendingOutputFrameCount + 1)
+            if output.count < capacity * 2 {
+                output = [Float](repeating: 0, count: capacity * 2)
+            }
+            var emittedFrames = UInt32(capacity)
+            var inputBuffer = AudioBuffer(
+                mNumberChannels: 2,
+                mDataByteSize: UInt32(frameCount) * Self.bytesPerFrame,
+                mData: UnsafeMutableRawPointer(mutating: input.baseAddress)
+            )
+
+            let status = output.withUnsafeMutableBytes { outputPtr in
                 var outputBufList = AudioBufferList(
                     mNumberBuffers: 1,
                     mBuffers: AudioBuffer(
                         mNumberChannels: 2,
-                        mDataByteSize: UInt32(outputBufferSize * MemoryLayout<Float>.size),
+                        mDataByteSize: UInt32(capacity) * Self.bytesPerFrame,
                         mData: outputPtr.baseAddress
                     )
                 )
 
                 return AudioConverterFillComplexBuffer(
                     converter,
-                    { (_, ioNumberDataPackets, ioData, _, inUserData) -> OSStatus in
-                        guard let userData = inUserData else {
-                            ioNumberDataPackets.pointee = 0
-                            return SystemAudioCapture.kNoMoreData
+                    { _, packets, data, _, context in
+                        let source = context?.assumingMemoryBound(to: AudioBuffer.self)
+                        guard let source, source.pointee.mDataByteSize > 0 else {
+                            packets.pointee = 0
+                            return Resampler.noMoreInput
                         }
-                        let srcBufList = userData.assumingMemoryBound(to: AudioBufferList.self)
-                        let available = srcBufList.pointee.mBuffers.mDataByteSize
-                        if available == 0 {
-                            ioNumberDataPackets.pointee = 0
-                            return SystemAudioCapture.kNoMoreData
-                        }
-                        ioData.pointee.mBuffers.mData = srcBufList.pointee.mBuffers.mData
-                        ioData.pointee.mBuffers.mDataByteSize = available
-                        ioNumberDataPackets.pointee = available / 8
-                        srcBufList.pointee.mBuffers.mDataByteSize = 0
-                        srcBufList.pointee.mBuffers.mData = nil
+                        data.pointee.mBuffers = source.pointee
+                        packets.pointee = source.pointee.mDataByteSize / Resampler.bytesPerFrame
+                        source.pointee.mDataByteSize = 0
                         return noErr
                     },
-                    &inputBufList,
-                    &ioOutputDataPacketSize,
+                    &inputBuffer,
+                    &emittedFrames,
                     &outputBufList,
                     nil
                 )
             }
+
+            guard (status == noErr || status == Self.noMoreInput), inputBuffer.mDataByteSize == 0 else {
+                conversionFailed(status)
+                return
+            }
+            guard emittedFrames > 0 else { return }
+            let timing = timeline.emit(frameCount: Int(emittedFrames))
+            output.withUnsafeBufferPointer { ptr in
+                clockCorrection.process(UnsafeBufferPointer(start: ptr.baseAddress, count: Int(emittedFrames) * 2), timing: timing, callback: callback)
+            }
         }
 
-        guard err == noErr || err == Self.kNoMoreData else { return nil }
-
-        let actualFrameCount = Int(ioOutputDataPacketSize)
-        guard actualFrameCount > 0 else { return nil }
-        return actualFrameCount * 2
+        private func conversionFailed(_ status: OSStatus) {
+            logger.error("System audio resampler failed to consume an input block (status \(status))")
+            needsReset = true
+            timeline.discardSegment()
+        }
     }
 
     // MARK: - Core Audio Helpers

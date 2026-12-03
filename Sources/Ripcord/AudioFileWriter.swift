@@ -100,10 +100,10 @@ final class AudioFileWriter: @unchecked Sendable {
         var status: OSStatus
         if channelCount > 1 {
             status = withUnsafePointer(to: &channelLayout) { layoutPtr in
-                ExtAudioFileCreateWithURL(fileURL, fileTypeID, &outputASBD, layoutPtr, AudioFileFlags.eraseFile.rawValue, &extFile)
+                ExtAudioFileCreateWithURL(fileURL, fileTypeID, &outputASBD, layoutPtr, 0, &extFile)
             }
         } else {
-            status = ExtAudioFileCreateWithURL(fileURL, fileTypeID, &outputASBD, nil, AudioFileFlags.eraseFile.rawValue, &extFile)
+            status = ExtAudioFileCreateWithURL(fileURL, fileTypeID, &outputASBD, nil, 0, &extFile)
         }
         guard status == noErr, let extFile else {
             throw WriterError.cannotCreate(status)
@@ -248,6 +248,16 @@ final class AudioFileWriter: @unchecked Sendable {
         case writeFailed(OSStatus)
         case finalizeFailed(OSStatus)
         case insufficientDiskSpace
+    }
+}
+
+func availableRecordingURL(in directory: URL, stem: String, fileExtension: String) -> URL {
+    var number = 0
+    while true {
+        let suffix = number == 0 ? "" : "-\(number)"
+        let candidate = directory.appendingPathComponent("\(stem)\(suffix).\(fileExtension)")
+        if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+        number += 1
     }
 }
 

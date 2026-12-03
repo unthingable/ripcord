@@ -200,6 +200,7 @@ final class TranscriptionService: @unchecked Sendable {
 
     /// Used by audio replacement: cancellation is not enough because a
     /// transcriber may still be reading the old file for a short time.
+    @MainActor
     func cancelTranscriptionAndWait(for fileURL: URL) async {
         let task = transcriptionOperationLock.withLock { () -> Task<Void, Never>? in
             guard requestedTranscriptionURL == fileURL || transcribingURL == fileURL else { return nil }

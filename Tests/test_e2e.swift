@@ -63,10 +63,11 @@ struct E2ETestRunner {
 
         // Step 2: Set up capture with thread-safe sample collection
         let capture = SystemAudioCapture()
-        let capturedSamples = ThreadSafeFloatArray()
+        let captured = CircularAudioBuffer(durationSeconds: 10)
 
-        capture.onSamples = { samples in
-            capturedSamples.append(samples)
+        capture.onSamples = { samples, timing in
+            guard timing.hostTimeIsReliable else { return }
+            captured.write(samples, startFrame: timing.hostFramePosition)
         }
 
         // Step 3: Start capture
@@ -97,9 +98,9 @@ struct E2ETestRunner {
         print("Stopping capture...")
         capture.stop()
 
-        let samples = capturedSamples.getAll()
-        let durationSec = Double(samples.count) / AudioConstants.sampleRate
-        print("Captured \(samples.count) mono samples (\(durationSec) seconds)")
+        let samples = captured.snapshot().samples
+        let durationSec = Double(samples.count / CircularAudioBuffer.channelsPerFrame) / AudioConstants.sampleRate
+        print("Captured \(samples.count) stereo samples (\(durationSec) seconds)")
 
         guard !samples.isEmpty else {
             throw CaptureTestError.noSamplesCaptured
@@ -113,13 +114,11 @@ struct E2ETestRunner {
             throw CaptureTestError.zeroFilledBuffers
         }
 
-        // Step 7: Convert mono to interleaved stereo and write
+        // Step 7: Write the selected stereo audio
         print("Writing captured audio to \(capturedURL.path)...")
-        let stereoSamples = monoToInterleavedStereo(mono: samples)
-
         let writer = AudioFileWriter(url: capturedURL, format: .wav, quality: .high)
         try writer.open()
-        try writer.append(samples: stereoSamples)
+        try writer.append(samples: samples)
         let info = try writer.finalize()
 
         print("Wrote \(info.duration)s, \(info.fileSize) bytes")
@@ -185,24 +184,6 @@ struct E2ETestRunner {
 
         let sumSquares = samples.reduce(0.0) { $0 + ($1 * $1) }
         return sqrt(sumSquares / Float(samples.count))
-    }
-}
-
-// Thread-safe float array for collecting samples from callback
-final class ThreadSafeFloatArray: @unchecked Sendable {
-    private var samples: [Float] = []
-    private let lock = NSLock()
-
-    func append(_ newSamples: [Float]) {
-        lock.lock()
-        defer { lock.unlock() }
-        samples.append(contentsOf: newSamples)
-    }
-
-    func getAll() -> [Float] {
-        lock.lock()
-        defer { lock.unlock() }
-        return samples
     }
 }
 

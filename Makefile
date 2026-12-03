@@ -7,6 +7,7 @@ SWIFTC = swiftc
 
 TEST_SOURCES = Tests/test_components.swift \
 	Sources/Ripcord/AudioConstants.swift \
+	Sources/Ripcord/AudioSampleChunk.swift \
 	Sources/Ripcord/CircularAudioBuffer.swift \
 	Sources/Ripcord/AudioFileWriter.swift
 
@@ -21,8 +22,8 @@ bundle: build
 	rm -rf $(BUNDLE)
 	mkdir -p $(BUNDLE)/Contents/MacOS
 	mkdir -p $(BUNDLE)/Contents/Resources
-	cp $(BIN_PATH)/$(APP_NAME) $(BUNDLE)/Contents/MacOS/$(APP_NAME)
-	cp $(BIN_PATH)/transcribe $(BUNDLE)/Contents/MacOS/transcribe
+	cp "$(BIN_PATH)/$(APP_NAME)" $(BUNDLE)/Contents/MacOS/$(APP_NAME)
+	cp "$(BIN_PATH)/transcribe" $(BUNDLE)/Contents/MacOS/transcribe
 	cp Info.plist $(BUNDLE)/Contents/Info.plist
 	@if ! git describe --exact-match --tags HEAD >/dev/null 2>&1; then \
 		HASH=$$(git rev-parse --short HEAD); \
@@ -53,6 +54,8 @@ test-e2e:
 	  -parse-as-library \
 	  -o $(BUILD_DIR)/test_e2e \
 	  Sources/Ripcord/AudioConstants.swift \
+	  Sources/Ripcord/AudioSampleChunk.swift \
+	  Sources/Ripcord/ClockDriftCorrector.swift \
 	  Sources/Ripcord/CircularAudioBuffer.swift \
 	  Sources/Ripcord/AudioFileWriter.swift \
 	  Sources/Ripcord/SystemAudioCapture.swift \

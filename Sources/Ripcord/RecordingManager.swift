@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreAudio
+import CryptoKit
 import FluidAudio
 import Foundation
 import Observation
@@ -142,24 +143,59 @@ struct TranscriptionConfig: Equatable {
 final class RecordingManager: @unchecked Sendable {
     private static let recentRecordingsPageSize = 10
 
+    static func sameRecordingURL(_ first: URL, _ second: URL) -> Bool {
+        first.resolvingSymlinksInPath().standardizedFileURL
+            == second.resolvingSymlinksInPath().standardizedFileURL
+    }
+
     var state: AppState = .starting
     private var initialStartupLaunched = false
-    var bufferDurationSeconds: Int = 300
+    @ObservationIgnored private let bufferDurationLock = NSLock()
+    @ObservationIgnored private var storedBufferDurationSeconds: Int = 300
+    var bufferDurationSeconds: Int {
+        get {
+            access(keyPath: \.bufferDurationSeconds)
+            return bufferDurationLock.withLock { storedBufferDurationSeconds }
+        }
+        set {
+            withMutation(keyPath: \.bufferDurationSeconds) {
+                bufferDurationLock.withLock { storedBufferDurationSeconds = newValue }
+            }
+        }
+    }
     var captureDurationSeconds: Int = 300
     var outputFormat: AudioOutputFormat = .wav
     var audioQuality: AudioQuality = .medium
-    var micEnabled: Bool = true
-    var systemCaptureEnabled: Bool = true
+    var micEnabled: Bool {
+        get {
+            access(keyPath: \.micEnabled)
+            return captureSourceLock.withLock { captureSourceState.micEnabled }
+        }
+        set { setCaptureSourceValue(newValue, at: \.micEnabled, observing: \.micEnabled) }
+    }
+    var systemCaptureEnabled: Bool {
+        get {
+            access(keyPath: \.systemCaptureEnabled)
+            return captureSourceLock.withLock { captureSourceState.systemCaptureEnabled }
+        }
+        set { setCaptureSourceValue(newValue, at: \.systemCaptureEnabled, observing: \.systemCaptureEnabled) }
+    }
     var nativeMicDebugEnabled: Bool = false
     var channelSplit: Bool = true
     var outputDirectory: URL
-    var recentRecordings: [RecordingInfo] = []  // newest first
+    @MainActor private(set) var recentRecordings: [RecordingInfo] = []  // newest first
     var hasMoreRecentRecordings = false
     var isLoadingMoreRecentRecordings = false
     private var recentRecordingsRequestedCount = recentRecordingsPageSize
     private var recentRecordingsLoadGeneration = 0
     var recordingElapsed: TimeInterval = 0
-    var micStatus: MicStatus = .off
+    var micStatus: MicStatus {
+        get {
+            access(keyPath: \.micStatus)
+            return captureSourceLock.withLock { captureSourceState.micStatus }
+        }
+        set { setCaptureSourceValue(newValue, at: \.micStatus, observing: \.micStatus) }
+    }
     var systemMicMode: SystemMicMode = .unavailable
     var waveformAmplitudes: [Float] = Array(repeating: 0, count: 100)
     var waveformBarStates: [BarState] = Array(repeating: .idle, count: 100)
@@ -170,21 +206,21 @@ final class RecordingManager: @unchecked Sendable {
     var visibleCaptureRange = CaptureFrameRange(0, 0)
     var pausedSelectionRange: CaptureFrameRange?
     var recordingSelectedRanges: [CaptureFrameRange] = []
-    var isEditingLatestRecording = false
-    var latestRecordingEditRange: CaptureFrameRange?
-    var latestRecordingEditVisibleRange: CaptureFrameRange?
-    var latestRecordingEditWaveformAmplitudes: [Float]?
-    var latestRecordingEditWaveformStates: [BarState]?
-    var latestRecordingEditFilledBarCount: Int?
-    var hasEditableLatestRecording: Bool { latestFinalizedDescriptor != nil }
-    var latestRecordingBoundaryRange: CaptureFrameRange? {
+    @MainActor private(set) var isEditingLatestRecording = false
+    @MainActor private(set) var latestRecordingEditRange: CaptureFrameRange?
+    @MainActor private(set) var latestRecordingEditVisibleRange: CaptureFrameRange?
+    @MainActor private(set) var latestRecordingEditWaveformAmplitudes: [Float]?
+    @MainActor private(set) var latestRecordingEditWaveformStates: [BarState]?
+    @MainActor private(set) var latestRecordingEditFilledBarCount: Int?
+    @MainActor var hasEditableLatestRecording: Bool { latestFinalizedDescriptor != nil }
+    @MainActor var latestRecordingBoundaryRange: CaptureFrameRange? {
         guard let descriptor = latestFinalizedDescriptor,
               let start = descriptor.sourceStart,
               let end = descriptor.sourceEnd else { return nil }
         return CaptureFrameRange(start, end)
     }
-    var isApplyingLatestRecordingEdit = false
-    var latestRecordingEditError: String?
+    @MainActor private(set) var isApplyingLatestRecordingEdit = false
+    @MainActor private(set) var latestRecordingEditError: String?
     var systemLevel: Float = 0
     var micLevel: Float = 0
     var selectedMicUID: String?
@@ -221,9 +257,20 @@ final class RecordingManager: @unchecked Sendable {
 
     private let systemCapture = SystemAudioCapture()
     private let micCapture = MicrophoneCapture()
+    private struct CaptureSourceState {
+        var micEnabled = true
+        var systemCaptureEnabled = true
+        var micStatus: MicStatus = .off
+    }
+    private let captureSourceLock = NSLock()
+    @ObservationIgnored private var captureSourceState = CaptureSourceState()
+    @ObservationIgnored private var captureSourceTimeline = CaptureSourceTimeline(
+        initial: CaptureSourceAvailability(system: true, mic: false)
+    )
+
     private let micChannelModeStore = MicChannelModeStore()
     private let micGainStore = MicGainStore()
-    private let micLatencyStore = MicLatencyStore(key: SettingsKey.micLatencySettings)
+    private let micLatencyStore: MicLatencyStore
     private let latencyEstimateQueue = DispatchQueue(label: "com.vibe.ripcord.latencyEstimate", qos: .utility)
 
     // CoreAudio callbacks write into these pre-allocated handoffs. A normal
@@ -242,11 +289,18 @@ final class RecordingManager: @unchecked Sendable {
     // wall-clock cadence so all 100 slots advance together.
     private var waveformTracker: WaveformTracker
 
-    // Pending sample accumulation for recording — protected by pendingLock
-    private var pendingActive = false
-    private var pendingSystemChunks: [AudioSampleChunk] = []
-    private var pendingMicChunks: [AudioSampleChunk] = []
-    private let pendingLock = NSLock()
+    // Audio-processing queue. Distinguish a late fill of a hole from two
+    // competing deliveries for the same source frames, including in pre-roll.
+    @ObservationIgnored private var receivedSystemRanges = CaptureLossLedger()
+    @ObservationIgnored private var receivedMicRanges = CaptureLossLedger()
+    private let inputSignalLock = NSLock()
+    @ObservationIgnored private var stopInputSignal: DispatchSemaphore?
+    private let captureLossLock = NSLock()
+    @ObservationIgnored private var systemCaptureLosses = CaptureLossLedger()
+    @ObservationIgnored private var micCaptureLosses = CaptureLossLedger()
+    // Raw source coordinates used to encode or to prove selected audio silent.
+    @ObservationIgnored private var writtenSystemRanges = CaptureLossLedger()
+    @ObservationIgnored private var writtenMicRanges = CaptureLossLedger()
 
     // Live transcript streaming
     private(set) var liveTranscriptStream: LiveTranscriptStream?
@@ -274,6 +328,8 @@ final class RecordingManager: @unchecked Sendable {
 
     // Dedicated write queue for off-thread file I/O
     private let writeQueue = DispatchQueue(label: "com.vibe.ripcord.writequeue")
+    private let activeOutputLock = NSLock()
+    @ObservationIgnored private var activeOutputURL: URL?
     private var writer: AudioFileWriter?  // Only accessed on writeQueue
     private var writeError: Error?         // Only accessed on writeQueue
     private var writeTimer: DispatchSourceTimer?  // Only accessed on writeQueue
@@ -284,35 +340,39 @@ final class RecordingManager: @unchecked Sendable {
     // Channel split snapshot — only accessed on writeQueue
     private var splitEnabled: Bool = true
 
-    // Silence detection state — only accessed on writeQueue
-    private var silenceEnabled: Bool = false
-    private var silenceThresholdLocal: Float = 0.01
-    private var silenceSampleThreshold: Int = 0
-    private var silenceSampleCount: Int = 0
-    private var silenceDetected: Bool = false
+    // writeQueue. Only the encoder's pass can commit a cut to the file.
+    @ObservationIgnored private var encodingFilter: RecordingSilenceFilter?
+    @ObservationIgnored private var previewFilter: RecordingSilenceFilter?
+    @ObservationIgnored private var publishedSilence: (revision: UInt64, paused: Bool)?
 
     // Pause tracking
     private var pausedDuration: TimeInterval = 0
     private var pauseStartTime: Date?
-    private var selectionTimeline = RecordingSelectionTimeline()
-    private var emittedThroughSourceFrame: CaptureFrame?
-    private var displayedVisibleStart: CaptureFrame = 0
-    private var waveformDisplayActive = false
+    @ObservationIgnored private var selectionTimeline = RecordingSelectionTimeline()
+    @ObservationIgnored private var emittedThroughSourceFrame: CaptureFrame = 0
+    @ObservationIgnored private var encodedRanges: [CaptureFrameRange] = []
+    @ObservationIgnored private var previewRanges: [CaptureFrameRange] = []
+    @ObservationIgnored private var previewThrough: CaptureFrame = 0
+    @ObservationIgnored private var selectionRevision: UInt64 = 0
+    @ObservationIgnored private var previewNeedsReset = false
+    @ObservationIgnored private var pendingStopFrame: CaptureFrame?
+    private var systemRetentionCursor: CaptureFrame = 0 // writeQueue
+    private var micRetentionCursor: CaptureFrame = 0 // writeQueue
+    private static let recordingRetentionFrames = 30 * AudioConstants.sampleRateInt
+    private static let micRetentionLookbehind = CaptureFrame(AudioConstants.sampleRateInt / 4)
     private let selectionTimelineLock = NSLock()
     private var recordingSplitSnapshot = true
     private var recordingFormatSnapshot: AudioOutputFormat = .wav
     private var recordingQualitySnapshot: AudioQuality = .medium
-    private var recordingMicAdvanceSnapshot = 0
-    private var latestFinalizedDescriptor: FinalizedRecordingDescriptor?
-    private var editableDescriptor: FinalizedRecordingDescriptor?
-    private var frozenFinalizedSystem: AudioBufferSnapshot?
-    private var frozenFinalizedMic: AudioBufferSnapshot?
-    private var editableFingerprint: FinalizedRecordingDescriptor.Fingerprint?
+    @ObservationIgnored private var recordingMicAlignment = FinalizedMicAlignment() // writeQueue
+    @MainActor private var latestFinalizedDescriptor: FinalizedRecordingDescriptor?
+    @MainActor @ObservationIgnored private var editableDescriptor: FinalizedRecordingDescriptor?
+    @MainActor @ObservationIgnored private var frozenEditCapture: FinalizedEditCapture?
     private static let storageMarginSeconds = 2
 
-    /// Max samples one source can accumulate without the other before we assume the other is off.
-    /// 500ms at 48kHz = 24000 samples.
-    private static let remainderCap = 24000
+    private let captureFrameNow: @Sendable () -> CaptureFrame
+    private let stopCoverageTimeout: TimeInterval
+    private let defaults: UserDefaults
 
     // Inline peak tracking for level meters (works during recording too)
     private var systemPeakAccum: Float = 0
@@ -331,8 +391,15 @@ final class RecordingManager: @unchecked Sendable {
     // Signal handlers for clean shutdown on kill
     private var signalSources: [DispatchSourceSignal] = []
 
-    init() {
-        let defaults = UserDefaults.standard
+    init(defaults: UserDefaults = .standard, startCaptureServices: Bool = true,
+         stopCoverageTimeout: TimeInterval = 5,
+         captureFrameNow: @escaping @Sendable () -> CaptureFrame = {
+             AudioSampleTiming.from(nil, sampleRate: AudioConstants.sampleRate).hostFramePosition
+         }) {
+        self.defaults = defaults
+        self.captureFrameNow = captureFrameNow
+        self.stopCoverageTimeout = stopCoverageTimeout
+        self.micLatencyStore = MicLatencyStore(key: SettingsKey.micLatencySettings, defaults: defaults)
         let defaultDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Documents")
             .appendingPathComponent("Ripcord")
@@ -481,6 +548,7 @@ final class RecordingManager: @unchecked Sendable {
             liveTranscriptConfirmThreshold = savedThresh
         }
 
+        guard startCaptureServices else { return }
         refreshSystemMicMode()
         deviceEnumerator.onDevicesChanged = { [weak self] devices in
             self?.handleInputDevicesChanged(devices)
@@ -643,8 +711,11 @@ final class RecordingManager: @unchecked Sendable {
         ) else { return }
 
         let audioExtensions: Set<String> = ["wav", "m4a"]
+        let activeURL = activeOutputLock.withLock { activeOutputURL?.resolvingSymlinksInPath().standardizedFileURL }
         let recordings: [(url: URL, size: UInt64, created: Date)] = files
-            .filter { audioExtensions.contains($0.pathExtension.lowercased()) }
+            .filter { audioExtensions.contains($0.pathExtension.lowercased())
+                && $0.resolvingSymlinksInPath().standardizedFileURL != activeURL
+                && !$0.lastPathComponent.hasSuffix(".native.wav") }
             .compactMap { url in
                 guard let attrs = try? fm.attributesOfItem(atPath: url.path),
                       let size = attrs[.size] as? UInt64,
@@ -667,7 +738,8 @@ final class RecordingManager: @unchecked Sendable {
 
         await MainActor.run {
             guard outputDirectory == dir, recentRecordingsLoadGeneration == generation else { return }
-            recentRecordings = Array(loaded)
+            let currentActiveURL = activeOutputLock.withLock { activeOutputURL?.resolvingSymlinksInPath().standardizedFileURL }
+            recentRecordings = loaded.filter { $0.url.resolvingSymlinksInPath().standardizedFileURL != currentActiveURL }
             hasMoreRecentRecordings = recordings.count > loaded.count
         }
     }
@@ -752,23 +824,31 @@ final class RecordingManager: @unchecked Sendable {
         try? data.write(to: recordingChannelMetadataURL(for: recordingURL), options: .atomic)
     }
 
-    private static func fingerprint(for url: URL) -> FinalizedRecordingDescriptor.Fingerprint? {
-        guard let values = try? url.resourceValues(forKeys: [
-            .fileSizeKey,
-            .contentModificationDateKey,
-        ]), let size = values.fileSize,
-           let modificationDate = values.contentModificationDate else { return nil }
+    static func fingerprint(for url: URL) -> FinalizedRecordingDescriptor.Fingerprint? {
+        var fileStat = stat()
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? UInt64,
+              let modificationDate = attributes[.modificationDate] as? Date,
+              lstat(url.path, &fileStat) == 0 else { return nil }
         return FinalizedRecordingDescriptor.Fingerprint(
-            size: UInt64(size),
-            modificationDate: modificationDate
+            size: size,
+            modificationDate: modificationDate,
+            device: Int64(fileStat.st_dev), inode: fileStat.st_ino,
+            changeSeconds: Int64(fileStat.st_ctimespec.tv_sec),
+            changeNanoseconds: Int64(fileStat.st_ctimespec.tv_nsec)
         )
     }
 
-    private static func synchronizeFile(at url: URL) {
+    private static func synchronizeFile(at url: URL) throws {
         let descriptor = open(url.path, O_RDONLY)
-        guard descriptor >= 0 else { return }
-        _ = fsync(descriptor)
-        close(descriptor)
+        guard descriptor >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { close(descriptor) }
+        guard fsync(descriptor) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
     }
 
     private static func synchronizeDirectory(containing url: URL) {
@@ -796,8 +876,16 @@ final class RecordingManager: @unchecked Sendable {
         }
     }
 
+    @MainActor
     func startRecording() {
-        guard state == .buffering, !isEditingLatestRecording, !isFinalizingRecording else { return }
+        guard state == .buffering, !isEditingLatestRecording, !isApplyingLatestRecordingEdit,
+              !isFinalizingRecording else { return }
+        let commandFrame = captureFrameNow()
+        let sources = captureSourceLock.withLock { captureSourceState }
+        guard sources.systemCaptureEnabled || (sources.micEnabled && sources.micStatus == .active) else {
+            state = .error("No active audio input is available for recording.")
+            return
+        }
         logger.error("Recording started")
         postRecordingTranscriptionPromptRequested = false
         postRecordingTranscriptionError = nil
@@ -825,7 +913,7 @@ final class RecordingManager: @unchecked Sendable {
             parts.append(trimmedPrefix)
         }
         parts.append(String(timestamp))
-        let filename = parts.joined(separator: "_") + ".\(outputFormat.fileExtension)"
+        let stem = parts.joined(separator: "_")
 
         let outputDir = outputDirectory
 
@@ -836,7 +924,7 @@ final class RecordingManager: @unchecked Sendable {
             return
         }
 
-        let fileURL = outputDir.appendingPathComponent(filename)
+        let fileURL = availableRecordingURL(in: outputDir, stem: stem, fileExtension: outputFormat.fileExtension)
         let newWriter = AudioFileWriter(url: fileURL, format: outputFormat, quality: audioQuality)
 
         do {
@@ -845,6 +933,7 @@ final class RecordingManager: @unchecked Sendable {
             state = .error("Failed to create recording: \(error)")
             return
         }
+        activeOutputLock.withLock { activeOutputURL = fileURL }
 
         if nativeMicDebugEnabled {
             let nativeDebugURL = fileURL
@@ -861,16 +950,57 @@ final class RecordingManager: @unchecked Sendable {
         // unwritten while it is visible, which is what makes later Out edits
         // reversible without truncating WAV/M4A files.
         let captureFrames = captureDurationSeconds * AudioConstants.sampleRateInt
-        let visible = currentVisibleCaptureRange()
-        let initialStart = max(visible.start, visible.end - CaptureFrame(captureFrames))
-        selectionTimelineLock.withLock {
-            selectionTimeline.start(with: CaptureFrameRange(initialStart, visible.end))
-            emittedThroughSourceFrame = visible.isEmpty ? nil : initialStart
-            displayedVisibleStart = visible.start
+        let micAdvanceFrames = currentEffectiveMicLatencyFrames()
+        let (systemHoldStart, micHoldStart, holdsReady) = audioProcessingQueue.sync {
+            flushAudioHandoffs()
+            let visible = initialRecordingCaptureRange()
+            let end = visible.isEmpty ? commandFrame : min(visible.end, commandFrame)
+            let desiredStart = end - CaptureFrame(captureFrames)
+            let knownStart = visible.isEmpty ? end : min(end, max(visible.start, desiredStart))
+            let lostStart = earliestRelevantCaptureLoss(in: CaptureFrameRange(desiredStart, knownStart),
+                                                        micAdvanceFrames: micAdvanceFrames)
+            let initialStart = min(knownStart, lostStart ?? knownStart)
+            // A second source can first deliver the middle of pre-roll. Leave
+            // room for the missing prefix when its capture history requires it.
+            let initial = CaptureFrameRange(initialStart, max(end, initialStart + 1))
+            let inputs = requiredRecordingInputs(in: initial, micAdvanceFrames: micAdvanceFrames) ?? []
+            let systemVisibleStart = max(initialStart, systemBuffer.visibleRange?.start ?? initialStart)
+            let systemStart = min(systemVisibleStart, inputs.first(where: { $0.source == .system })?.raw.start ?? systemVisibleStart)
+            let micWanted = initialStart - Self.micRetentionLookbehind
+            let micVisibleStart = max(micWanted, micBuffer.visibleRange?.start ?? micWanted)
+            let micStart = min(micVisibleStart, inputs.first(where: { $0.source == .mic })?.raw.start ?? micVisibleStart)
+            let systemReady = systemBuffer.beginRecordingRetention(from: systemStart, extraFrames: Self.recordingRetentionFrames)
+            let micReady = micBuffer.beginRecordingRetention(from: micStart, extraFrames: Self.recordingRetentionFrames)
+            if !systemReady || !micReady {
+                if systemReady { systemBuffer.endRecordingRetention() }
+                if micReady { micBuffer.endRecordingRetention() }
+            } else {
+                captureLossLock.withLock {
+                    writtenSystemRanges = CaptureLossLedger()
+                    writtenMicRanges = CaptureLossLedger()
+                }
+                selectionTimelineLock.withLock {
+                    selectionTimeline.start(with: CaptureFrameRange(initialStart, end))
+                    emittedThroughSourceFrame = initialStart
+                    encodedRanges.removeAll()
+                    previewRanges.removeAll()
+                    previewThrough = initialStart
+                    selectionRevision &+= 1
+                    previewNeedsReset = false
+                    pendingStopFrame = nil
+                }
+            }
+            return (systemStart, micStart, systemReady && micReady)
         }
-        recordingSelectedRanges = visible.isEmpty
-            ? []
-            : [CaptureFrameRange(initialStart, visible.end)]
+        guard holdsReady else {
+            _ = try? newWriter.finalize()
+            activeOutputLock.withLock { activeOutputURL = nil }
+            state = .error("Could not retain audio for the recording.")
+            return
+        }
+        recordingSelectedRanges = selectionTimelineLock.withLock {
+            selectionTimeline.selectedRanges(at: commandFrame)
+        }
         latestFinalizedDescriptor = nil
         recordingSplitSnapshot = channelSplit
         recordingFormatSnapshot = outputFormat
@@ -881,38 +1011,31 @@ final class RecordingManager: @unchecked Sendable {
         waveformTracker.markRecentBars(barsInCapture, state: .recorded)
         waveformTracker.setBarState(.recorded)
 
-        // Enable pending AFTER reading (tiny sample gap is negligible)
-        pendingLock.lock()
-        pendingActive = true
-        pendingSystemChunks.removeAll()
-        pendingMicChunks.removeAll()
-        pendingLock.unlock()
-
         // Snapshot settings for writeQueue (read from main thread before dispatch)
         let split = channelSplit
         let silenceOn = silenceAutoPauseEnabled
         let silenceThresh = silenceThreshold
         let silenceTimeout = silenceTimeoutSeconds
-        let micAdvanceFrames = currentEffectiveMicLatencyFrames()
-        recordingMicAdvanceSnapshot = micAdvanceFrames
 
         writeQueue.async { [weak self] in
             guard let self else { return }
             self.writer = newWriter
             self.writeError = nil
+            self.systemRetentionCursor = systemHoldStart
+            self.micRetentionCursor = micHoldStart
             self.effectiveMicAdvanceFrames = micAdvanceFrames
+            self.recordingMicAlignment = FinalizedMicAlignment(constantAdvanceFrames: micAdvanceFrames)
             self.splitEnabled = split
-            self.silenceEnabled = silenceOn
-            self.silenceThresholdLocal = silenceThresh
-            self.silenceSampleThreshold = Int(silenceTimeout * Double(AudioConstants.sampleRateInt))
-            self.silenceSampleCount = 0
-            self.silenceDetected = false
+            self.encodingFilter = silenceOn ? RecordingSilenceFilter(
+                threshold: silenceThresh, timeoutFrames: Int(silenceTimeout * AudioConstants.sampleRate)
+            ) : nil
+            self.previewFilter = self.encodingFilter
 
             // Start write timer (fires every 50ms on writeQueue)
             let timer = DispatchSource.makeTimerSource(queue: self.writeQueue)
             timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
             timer.setEventHandler { [weak self] in
-                self?.flushPendingSamples()
+                self?.updateRecordingWriter()
             }
             timer.resume()
             self.writeTimer = timer
@@ -920,6 +1043,7 @@ final class RecordingManager: @unchecked Sendable {
 
         // Update state and start elapsed timer
         state = .recording
+        isSilencePaused = false
         recordingStartTime = Date()
         recordingElapsed = 0
         pausedDuration = 0
@@ -932,18 +1056,28 @@ final class RecordingManager: @unchecked Sendable {
 
         if autoLiveTranscript && !liveTranscriptEnabled && !skipAutomaticTranscription {
             autoLiveTranscriptStartedForRecording = true
-            Task { await setLiveTranscriptEnabled(true) }
+            Task { @MainActor [weak self] in
+                guard let self, self.autoLiveTranscriptStartedForRecording,
+                      self.state == .recording || self.state == .paused else { return }
+                await self.setLiveTranscriptEnabled(true)
+            }
         }
     }
 
     func stopRecording(promptHostID: UUID? = nil) {
         guard (state == .recording || state == .paused), !isFinalizingRecording else { return }
         logger.error("Recording stopping")
-        let stopFrame = currentVisibleCaptureRange().end
-        let finalizedSpans = selectionTimelineLock.withLock { () -> [SourceOutputSpan] in
-            selectionTimeline.stop(at: stopFrame)
-            return selectionTimeline.outputSpans(at: stopFrame)
+        let coverageDeadline = DispatchTime.now() + stopCoverageTimeout
+        let stopFrame = selectionTimelineLock.withLock {
+            let frame = captureFrameNow()
+            if nativeMicDebugEnabled { micCapture.stopNativeDebugRecording() }
+            pendingStopFrame = frame
+            selectionTimeline.stop(at: frame)
+            selectionRevision &+= 1
+            return frame
         }
+        _ = systemBuffer.freezeRecordingRetention(through: stopFrame)
+        _ = micBuffer.freezeRecordingRetention(through: stopFrame + Self.micRetentionLookbehind)
 
         if autoLiveTranscriptStartedForRecording && liveTranscriptEnabled {
             Task { await setLiveTranscriptEnabled(false) }
@@ -979,17 +1113,6 @@ final class RecordingManager: @unchecked Sendable {
         waveformTracker.dimAllBars()
         waveformTracker.setBarState(.idle)
 
-        // Disable pending accumulation and grab remaining samples
-        pendingLock.lock()
-        pendingActive = false
-        pendingSystemChunks.removeAll()
-        pendingMicChunks.removeAll()
-        pendingLock.unlock()
-
-        if nativeMicDebugEnabled {
-            micCapture.stopNativeDebugRecording()
-        }
-
         // Publish the stopped state before finalization so the UI can present the
         // transcription controls while the file is still being finalized.
         isFinalizingRecording = true
@@ -1010,26 +1133,78 @@ final class RecordingManager: @unchecked Sendable {
 
             self.writeTimer?.cancel()
             self.writeTimer = nil
-            self.commitSelectedTimeline(upTo: stopFrame)
-
-            if let writer = self.writer {
-                if let writeError = self.writeError {
-                    _ = try? writer.finalize()
-                    failureMessage = writeError.localizedDescription
-                } else {
-                    do {
-                        finalizedInfo = try writer.finalize()
-                    } catch {
-                        failureMessage = error.localizedDescription
+            // Freezing the manual selection does not seal the input. Keep servicing
+            // callbacks until every selected interval, including automatic silence
+            // cuts, has exact PCM coverage from all required sources.
+            let signal = DispatchSemaphore(value: 0)
+            self.inputSignalLock.withLock { self.stopInputSignal = signal }
+            self.audioProcessingQueue.sync { self.flushAudioHandoffs() }
+            while !self.processRecording(through: stopFrame, at: stopFrame, preview: false) {
+                if DispatchTime.now() >= coverageDeadline || signal.wait(timeout: coverageDeadline) == .timedOut {
+                    self.audioProcessingQueue.sync { self.flushAudioHandoffs() }
+                    if !self.processRecording(through: stopFrame, at: stopFrame, preview: false) {
+                        self.writeError = RecordingError.inputNotCaughtUp
                     }
+                    break
+                }
+            }
+            self.inputSignalLock.withLock { self.stopInputSignal = nil }
+            let finalizedSpans = self.selectionTimelineLock.withLock {
+                var output: CaptureFrame = 0
+                return self.encodedRanges.map { range in
+                    defer { output += CaptureFrame(range.count) }
+                    return SourceOutputSpan(source: range, outputStart: output)
+                }
+            }
+            if finalizedSpans.isEmpty, self.writeError == nil { self.writeError = RecordingError.noSelectedAudio }
+            if let writer = self.writer {
+                do {
+                    finalizedInfo = try writer.finalize()
+                } catch {
+                    failureMessage = error.localizedDescription
                 }
             } else {
                 failureMessage = RecordingError.noWriter.localizedDescription
             }
 
+            // Seal after the codec has flushed. Check even the ranges that the
+            // encoder skipped as silence, in the same drain that releases the holds.
+            let captureError: Error? = self.audioProcessingQueue.sync {
+                self.flushAudioHandoffs()
+                let selectedLoss = self.captureLossLock.withLock {
+                    self.writtenSystemRanges.ranges.contains { range in
+                        range.map { self.systemCaptureLosses.intersects($0) } ?? true
+                    } || self.writtenMicRanges.ranges.contains { range in
+                        range.map { self.micCaptureLosses.intersects($0) } ?? true
+                    }
+                }
+                let systemError = self.systemBuffer.endRecordingRetention()
+                let micError = self.micBuffer.endRecordingRetention()
+                if selectedLoss { return RecordingError.captureLoss }
+                return systemError ?? micError
+            }
+            if let error = self.writeError ?? captureError {
+                failureMessage = error.localizedDescription
+                finalizedInfo = nil
+            }
+
+            let finalizedMicAdvanceFrames = self.recordingMicAlignment.constantAdvanceFrames
+            let partialFileURL = self.writer?.url
             self.writer = nil
             self.writeError = nil
 
+            if failureMessage != nil, let fileURL = partialFileURL, FileManager.default.fileExists(atPath: fileURL.path) {
+                let partialURL = availableRecordingURL(
+                    in: fileURL.deletingLastPathComponent(), stem: fileURL.lastPathComponent,
+                    fileExtension: "incomplete"
+                )
+                do {
+                    try FileManager.default.moveItem(at: fileURL, to: partialURL)
+                    failureMessage! += " Partial file: \(partialURL.lastPathComponent)"
+                } catch {
+                    failureMessage! += " Partial file could not be renamed: \(fileURL.lastPathComponent)"
+                }
+            }
             if var info = finalizedInfo, !sanitizedName.isEmpty {
                 let ext = info.url.pathExtension
                 let stem = info.url.deletingPathExtension().lastPathComponent
@@ -1044,11 +1219,14 @@ final class RecordingManager: @unchecked Sendable {
                 }
             }
 
+            self.activeOutputLock.withLock { self.activeOutputURL = nil }
+
             DispatchQueue.main.async { [weak self] in
                 self?.finishStoppingRecording(
                     info: finalizedInfo,
                     failureMessage: failureMessage,
                     finalizedSpans: finalizedSpans,
+                    finalizedMicAdvanceFrames: finalizedMicAdvanceFrames,
                     skipAutomaticTranscription: skipAutomaticTranscription,
                     transcriptionMode: transcriptionMode
                 )
@@ -1056,10 +1234,12 @@ final class RecordingManager: @unchecked Sendable {
         }
     }
 
+    @MainActor
     private func finishStoppingRecording(
         info: RecordingInfo?,
         failureMessage: String?,
         finalizedSpans: [SourceOutputSpan],
+        finalizedMicAdvanceFrames: Int?,
         skipAutomaticTranscription: Bool,
         transcriptionMode: PostRecordingTranscriptionMode
     ) {
@@ -1081,7 +1261,7 @@ final class RecordingManager: @unchecked Sendable {
         logger.error("Recording stopped: \(info.url.lastPathComponent) (\(info.formattedDuration), \(info.formattedSize))")
         recentRecordings.removeAll { $0.url == info.url }
         recentRecordings.insert(info, at: 0)
-        UserDefaults.standard.set(true, forKey: SettingsKey.hasRecordedBefore)
+        defaults.set(true, forKey: SettingsKey.hasRecordedBefore)
         if let fingerprint = Self.fingerprint(for: info.url) {
             latestFinalizedDescriptor = FinalizedRecordingDescriptor(
                 recording: info,
@@ -1089,7 +1269,7 @@ final class RecordingManager: @unchecked Sendable {
                 split: recordingSplitSnapshot,
                 format: recordingFormatSnapshot,
                 quality: recordingQualitySnapshot,
-                micAdvanceFrames: recordingMicAdvanceSnapshot,
+                micAdvanceFrames: finalizedMicAdvanceFrames,
                 fingerprint: fingerprint
             )
         } else {
@@ -1121,66 +1301,53 @@ final class RecordingManager: @unchecked Sendable {
     func pauseRecording() {
         guard state == .recording else { return }
         logger.error("Recording paused")
-
-        // Stop accumulating samples for recording
-        pendingLock.lock()
-        pendingActive = false
-        pendingSystemChunks.removeAll()
-        pendingMicChunks.removeAll()
-        pendingLock.unlock()
-
-        // Update bar states to paused
-        waveformTracker.setBarState(.paused)
-
-        // Track pause time
-        pauseStartTime = Date()
-        let visible = currentVisibleCaptureRange()
-        selectionTimelineLock.withLock {
-            selectionTimeline.pause(at: visible.end)
-            if let edit = selectionTimeline.pauseEdit {
-                pausedSelectionRange = CaptureFrameRange(edit.out, edit.in)
-            }
+        pausedSelectionRange = selectionTimelineLock.withLock {
+            let frame = captureFrameNow()
+            if nativeMicDebugEnabled { micCapture.stopNativeDebugRecording() }
+            selectionTimeline.pause(at: frame)
+            selectionRevision &+= 1
+            return selectionTimeline.pauseEdit.map { CaptureFrameRange(displayedPauseOut($0), $0.in) }
         }
-
+        waveformTracker.setBarState(.paused)
+        pauseStartTime = Date()
+        isSilencePaused = false
         state = .paused
     }
 
     func updatePausedSelection(out: CaptureFrame? = nil, in: CaptureFrame? = nil) {
         guard state == .paused else { return }
         let visible = currentVisibleCaptureRange()
-        selectionTimelineLock.withLock {
+        pausedSelectionRange = selectionTimelineLock.withLock {
+            let previous = selectionTimeline.pauseEdit
             selectionTimeline.updatePause(
                 out: out,
                 in: `in`,
-                now: visible.end,
-                visible: visible
+                now: min(visible.end, captureFrameNow()),
+                visible: visible,
+                committedThrough: emittedThroughSourceFrame,
+                displayedOut: previous.map(displayedPauseOut)
             )
-            if let edit = selectionTimeline.pauseEdit {
-                pausedSelectionRange = CaptureFrameRange(edit.out, edit.in)
+            if selectionTimeline.pauseEdit != previous {
+                selectionRevision &+= 1
+                previewNeedsReset = true
             }
+            return selectionTimeline.pauseEdit.map { CaptureFrameRange(displayedPauseOut($0), $0.in) }
         }
     }
 
     func resumeRecording() {
         guard state == .paused else { return }
         logger.error("Recording resumed")
+        selectionTimelineLock.withLock {
+            selectionTimeline.resume(at: captureFrameNow())
+            selectionRevision &+= 1
+        }
 
         // Accumulate paused duration
         if let pauseStart = pauseStartTime {
             pausedDuration += Date().timeIntervalSince(pauseStart)
             pauseStartTime = nil
         }
-
-        let resumeFrame = currentVisibleCaptureRange().end
-        selectionTimelineLock.withLock {
-            selectionTimeline.resume(at: resumeFrame)
-        }
-
-        pendingLock.lock()
-        pendingActive = true
-        pendingSystemChunks.removeAll()
-        pendingMicChunks.removeAll()
-        pendingLock.unlock()
 
         // Update bar states to recorded
         waveformTracker.setBarState(.recorded)
@@ -1201,8 +1368,31 @@ final class RecordingManager: @unchecked Sendable {
             await startMic()
         } else {
             micCapture.stop()
+            audioProcessingQueue.sync {
+                flushAudioHandoffs()
+                micBuffer.allowRecordingForwardRestart()
+            }
             micStatus = .off
         }
+    }
+
+    private func setCaptureSourceValue<Value: Equatable>(
+        _ value: Value, at keyPath: WritableKeyPath<CaptureSourceState, Value>,
+        observing property: KeyPath<RecordingManager, Value>
+    ) {
+        guard captureSourceLock.withLock({ captureSourceState[keyPath: keyPath] != value }) else { return }
+        // Observation can call back into a getter, so notify outside the state lock.
+        withMutation(keyPath: property) {
+            captureSourceLock.withLock {
+                captureSourceState[keyPath: keyPath] = value
+                captureSourceTimeline.record(
+                    CaptureSourceAvailability(system: captureSourceState.systemCaptureEnabled,
+                                              mic: captureSourceState.micEnabled && captureSourceState.micStatus == .active),
+                    at: captureFrameNow()
+                )
+            }
+        }
+        inputSignalLock.withLock { _ = stopInputSignal?.signal() }
     }
 
     func updateChannelSplit(_ enabled: Bool) {
@@ -1210,6 +1400,7 @@ final class RecordingManager: @unchecked Sendable {
         UserDefaults.standard.set(enabled, forKey: SettingsKey.channelSplit)
     }
 
+    @MainActor
     func updateBufferDuration(_ seconds: Int) {
         guard state != .recording && state != .paused && !isFinalizingRecording else { return }
         if isEditingLatestRecording { cancelLatestRecordingEdit() }
@@ -1236,20 +1427,34 @@ final class RecordingManager: @unchecked Sendable {
         UserDefaults.standard.set(captureDurationSeconds, forKey: SettingsKey.captureDuration)
     }
 
+    @MainActor
     func updateLatestRecordingEdit(start: CaptureFrame? = nil, end: CaptureFrame? = nil) {
-        guard state == .buffering, let descriptor = latestFinalizedDescriptor,
-              descriptor.recording.url == recentRecordings.first?.url else { return }
+        guard state == .buffering, !isApplyingLatestRecordingEdit,
+              let descriptor = latestFinalizedDescriptor,
+              let recentURL = recentRecordings.first?.url,
+              Self.sameRecordingURL(descriptor.recording.url, recentURL) else { return }
         if !isEditingLatestRecording {
+            guard !visibleCaptureRange.isEmpty else { return }
+            frozenEditCapture = audioProcessingQueue.sync {
+                let sources = captureSourceLock.withLock { captureSourceTimeline }
+                let (systemLosses, micLosses) = captureLossLock.withLock {
+                    (systemCaptureLosses, micCaptureLosses)
+                }
+                return FinalizedEditCapture(
+                    system: systemBuffer.snapshotWithCoverage(),
+                    mic: micBuffer.snapshotWithCoverage(),
+                    sources: sources,
+                    systemLosses: systemLosses,
+                    micLosses: micLosses
+                )
+            }
             latestRecordingEditError = nil
             editableDescriptor = descriptor
-            frozenFinalizedSystem = systemBuffer.snapshot()
-            frozenFinalizedMic = micBuffer.snapshot()
             latestRecordingEditVisibleRange = visibleCaptureRange
             latestRecordingEditWaveformAmplitudes = waveformAmplitudes
             latestRecordingEditWaveformStates = waveformBarStates
             latestRecordingEditFilledBarCount = filledBarCount
             latestRecordingEditRange = latestRecordingBoundaryRange
-            editableFingerprint = descriptor.fingerprint
             isEditingLatestRecording = true
         }
         guard var range = latestRecordingEditRange,
@@ -1263,6 +1468,7 @@ final class RecordingManager: @unchecked Sendable {
         latestRecordingEditRange = range
     }
 
+    @MainActor
     func cancelLatestRecordingEdit() {
         isEditingLatestRecording = false
         latestRecordingEditError = nil
@@ -1272,84 +1478,62 @@ final class RecordingManager: @unchecked Sendable {
         latestRecordingEditWaveformAmplitudes = nil
         latestRecordingEditWaveformStates = nil
         latestRecordingEditFilledBarCount = nil
-        frozenFinalizedSystem = nil
-        frozenFinalizedMic = nil
-        editableFingerprint = nil
+        frozenEditCapture = nil
     }
 
+    @MainActor
     func applyLatestRecordingEdit() async {
         guard !isApplyingLatestRecordingEdit, isEditingLatestRecording,
               let descriptor = editableDescriptor,
               let range = latestRecordingEditRange, !range.isEmpty,
-              let system = frozenFinalizedSystem,
-              let mic = frozenFinalizedMic,
-              let expectedFingerprint = editableFingerprint else { return }
+              let visible = latestRecordingEditVisibleRange,
+              let capture = frozenEditCapture else { return }
         isApplyingLatestRecordingEdit = true
         latestRecordingEditError = nil
         defer { isApplyingLatestRecordingEdit = false }
 
-        let recording = descriptor.recording
-        await transcriptionService.cancelTranscriptionAndWait(for: recording.url)
-        guard Self.fingerprint(for: recording.url) == expectedFingerprint else {
-            latestRecordingEditError = AudioEditRenderer.RenderError.targetChanged.localizedDescription
+        let plan = FinalizedBoundaryEditPlan(selection: range, descriptor: descriptor)
+        guard plan.extensionsAreRetained(in: visible) else {
+            latestRecordingEditError = FinalizedEditCapture.ExtensionError.samplesUnavailable.localizedDescription
             return
         }
-        let ext = descriptor.format.fileExtension
+        let recording = descriptor.recording
+        let micAdvanceFrames = currentEffectiveMicLatencyFrames()
         let staging = recording.url.deletingLastPathComponent().appendingPathComponent(
-            ".\(recording.url.deletingPathExtension().lastPathComponent).ripcord-edit-\(UUID().uuidString).\(ext)"
+            ".\(recording.url.deletingPathExtension().lastPathComponent).ripcord-edit-\(UUID().uuidString).\(descriptor.format.fileExtension)"
         )
         guard !FileManager.default.fileExists(atPath: staging.path) else { return }
+        var retainStaging = false
+        defer { if !retainStaging { try? FileManager.default.removeItem(at: staging) } }
         do {
-            let plan = FinalizedBoundaryEditPlan(selection: range, descriptor: descriptor)
-            let prefix = plan.prefixRange.map {
-                packedCaptureRange(
-                    $0,
-                    systemSnapshot: system,
-                    micSnapshot: mic,
-                    split: descriptor.split,
-                    micAdvanceFrames: descriptor.micAdvanceFrames
+            let (rendered, usesMicAlignment) = try await Task.detached(priority: .userInitiated) {
+                try Self.renderLatestRecordingEdit(
+                    plan: plan, descriptor: descriptor, capture: capture,
+                    currentMicAdvanceFrames: micAdvanceFrames, to: staging
                 )
-            } ?? []
-            let suffix = plan.suffixRange.map {
-                packedCaptureRange(
-                    $0,
-                    systemSnapshot: system,
-                    micSnapshot: mic,
-                    split: descriptor.split,
-                    micAdvanceFrames: descriptor.micAdvanceFrames
-                )
-            } ?? []
-            let expectedDuration =
-                Double(prefix.count / 2 + suffix.count / 2) / AudioConstants.sampleRate
-                + (plan.originalCrop.map { $0.upperBound - $0.lowerBound } ?? 0)
-            let rendered = try AudioEditRenderer.render(
-                from: recording.url,
-                originalCrop: plan.originalCrop,
-                prefix: prefix,
-                suffix: suffix,
-                to: staging,
-                format: descriptor.format,
-                quality: descriptor.quality
-            )
-            guard let stagedDuration = Self.audioDuration(url: staging),
-                  abs(stagedDuration - expectedDuration) < max(0.15, expectedDuration * 0.01),
-                  rendered.fileSize > 0,
-                  let stagedFile = try? AVAudioFile(forReading: staging),
-                  stagedFile.processingFormat.channelCount == 2 else {
-                throw AudioEditRenderer.RenderError.verificationFailed
-            }
-            Self.synchronizeFile(at: staging)
-            guard Self.fingerprint(for: recording.url) == expectedFingerprint else {
+            }.value
+            guard isEditingLatestRecording else { return }
+            try Task.checkCancellation()
+            await transcriptionService.cancelTranscriptionAndWait(for: recording.url)
+            guard isEditingLatestRecording else { return }
+            try Task.checkCancellation()
+            guard latestFinalizedDescriptor?.recording.url == recording.url,
+                  latestFinalizedDescriptor?.fingerprint == descriptor.fingerprint else {
                 throw AudioEditRenderer.RenderError.targetChanged
             }
-            _ = try FileManager.default.replaceItemAt(recording.url, withItemAt: staging,
-                                                        backupItemName: nil, options: [])
+            if usesMicAlignment, micAdvanceFrames != currentEffectiveMicLatencyFrames() {
+                throw FinalizedEditCapture.ExtensionError.micAlignmentChanged
+            }
+            try await Task.detached(priority: .userInitiated) {
+                try Self.replaceEditedRecording(at: recording.url, with: staging, expected: descriptor.fingerprint)
+            }.value
             Self.synchronizeDirectory(containing: recording.url)
             var updated = rendered
             updated.url = recording.url
             updated.channelsAreSplit = descriptor.split
             Self.writeChannelSplit(descriptor.split, for: recording.url)
-            recentRecordings.removeAll { $0.url == recording.url }
+            recentRecordingsLoadGeneration += 1
+            recentRecordings.removeAll { Self.sameRecordingURL($0.url, recording.url) }
             recentRecordings.insert(updated, at: 0)
             let newRanges = RecordingSelectionTimeline.coalesced(
                 descriptor.spans.compactMap { span -> CaptureFrameRange? in
@@ -1373,13 +1557,107 @@ final class RecordingManager: @unchecked Sendable {
                     micAdvanceFrames: descriptor.micAdvanceFrames,
                     fingerprint: fingerprint
                 )
+            } else {
+                latestFinalizedDescriptor = nil
             }
             cancelLatestRecordingEdit()
         } catch {
-            try? FileManager.default.removeItem(at: staging)
+            if let conflict = error as? EditReplacementConflict, conflict.preservedURL == staging {
+                retainStaging = true
+            }
+            guard isEditingLatestRecording, !(error is CancellationError) else { return }
             latestRecordingEditError = error.localizedDescription
             logger.error("Could not apply recording edit: \(error.localizedDescription)")
         }
+    }
+
+    static func renderLatestRecordingEdit(
+        plan: FinalizedBoundaryEditPlan, descriptor: FinalizedRecordingDescriptor,
+        capture: FinalizedEditCapture, currentMicAdvanceFrames: Int, to staging: URL
+    ) throws -> (RecordingInfo, Bool) {
+        let target = descriptor.recording.url
+        guard fingerprint(for: target) == descriptor.fingerprint else {
+            throw AudioEditRenderer.RenderError.targetChanged
+        }
+        let prefix = try capture.extensionAudio(
+            in: plan.prefixRange, split: descriptor.split, recordedMicAdvanceFrames: descriptor.micAdvanceFrames,
+            currentMicAdvanceFrames: currentMicAdvanceFrames
+        )
+        let suffix = try capture.extensionAudio(
+            in: plan.suffixRange, split: descriptor.split, recordedMicAdvanceFrames: descriptor.micAdvanceFrames,
+            currentMicAdvanceFrames: currentMicAdvanceFrames
+        )
+        let expectedDuration =
+            Double(prefix.samples.count / 2 + suffix.samples.count / 2) / AudioConstants.sampleRate
+            + (plan.originalCrop.map { $0.upperBound - $0.lowerBound } ?? 0)
+        let rendered = try AudioEditRenderer.render(
+            from: target, originalCrop: plan.originalCrop, prefix: prefix.samples, suffix: suffix.samples,
+            to: staging, format: descriptor.format, quality: descriptor.quality
+        )
+        guard let stagedFile = try? AVAudioFile(forReading: staging),
+              stagedFile.processingFormat.channelCount == 2,
+              stagedFile.processingFormat.sampleRate > 0,
+              abs(Double(stagedFile.length) / stagedFile.processingFormat.sampleRate - expectedDuration)
+                  < max(0.15, expectedDuration * 0.01),
+              rendered.fileSize > 0 else {
+            throw AudioEditRenderer.RenderError.verificationFailed
+        }
+        // Preserve the original metadata on the staged file while keeping the
+        // new modification time used to detect stale transcripts.
+        let flags = copyfile_flags_t(COPYFILE_METADATA | COPYFILE_NOFOLLOW)
+        guard copyfile(target.path, staging.path, nil, flags) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: staging.path)
+        try synchronizeFile(at: staging)
+        return (rendered, prefix.usesMicAlignment || suffix.usesMicAlignment)
+    }
+
+    struct EditReplacementConflict: LocalizedError {
+        let preservedURL: URL
+        let originalRestored: Bool
+        var errorDescription: String? {
+            let result = originalRestored ? "The displaced file was restored to the original path." : "The edited audio is at the original path."
+            return "The recording changed during replacement. \(result) The other file was preserved at \(preservedURL.path)."
+        }
+    }
+
+    static func replaceEditedRecording(
+        at target: URL, with staging: URL, expected: FinalizedRecordingDescriptor.Fingerprint,
+        beforeSwap: () -> Void = {}
+    ) throws {
+        guard fingerprint(for: target) == expected else {
+            throw AudioEditRenderer.RenderError.targetChanged
+        }
+        let originalDigest = try recordingDigest(at: target)
+        guard fingerprint(for: target) == expected else {
+            throw AudioEditRenderer.RenderError.targetChanged
+        }
+        beforeSwap()
+        guard renamex_np(staging.path, target.path, UInt32(RENAME_SWAP)) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        if let displaced = fingerprint(for: staging),
+           displaced.device == expected.device, displaced.inode == expected.inode,
+           displaced.size == expected.size, displaced.modificationDate == expected.modificationDate,
+           (try? recordingDigest(at: staging)) == originalDigest {
+            try FileManager.default.removeItem(at: staging)
+            return
+        }
+        let restored = renamex_np(staging.path, target.path, UInt32(RENAME_SWAP)) == 0
+        let recovered = target.deletingLastPathComponent().appendingPathComponent(
+            "\(target.deletingPathExtension().lastPathComponent)-recovered-\(UUID().uuidString).\(target.pathExtension)"
+        )
+        let preserved = renamex_np(staging.path, recovered.path, UInt32(RENAME_EXCL)) == 0 ? recovered : staging
+        throw EditReplacementConflict(preservedURL: preserved, originalRestored: restored)
+    }
+
+    private static func recordingDigest(at url: URL) throws -> SHA256.Digest {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var hash = SHA256()
+        while let data = try file.read(upToCount: 1_048_576), !data.isEmpty { hash.update(data: data) }
+        return hash.finalize()
     }
 
     func transcriptIsStale(for recording: RecordingInfo) -> Bool {
@@ -1403,6 +1681,7 @@ final class RecordingManager: @unchecked Sendable {
         UserDefaults.standard.set(quality.rawValue, forKey: SettingsKey.audioQuality)
     }
 
+    @MainActor
     func updateOutputDirectory(_ url: URL) {
         if isEditingLatestRecording { cancelLatestRecordingEdit() }
         latestFinalizedDescriptor = nil
@@ -1509,14 +1788,17 @@ final class RecordingManager: @unchecked Sendable {
         }
     }
 
+    @MainActor
     func transcribeRecording(_ recording: RecordingInfo, config: TranscriptionConfig? = nil, overwrite: Bool = false) {
         guard transcriptionService.modelsReady else { return }
+        if isApplyingLatestRecordingEdit, let editingURL = editableDescriptor?.recording.url,
+           Self.sameRecordingURL(editingURL, recording.url) { return }
         let effectiveConfig = config ?? transcriptionConfig
         let channelsAreSplit: Bool
         if let savedValue = recording.channelsAreSplit {
             channelsAreSplit = savedValue
         } else if let descriptor = latestFinalizedDescriptor,
-                  descriptor.recording.url == recording.url {
+                  Self.sameRecordingURL(descriptor.recording.url, recording.url) {
             channelsAreSplit = descriptor.split
         } else {
             channelsAreSplit = false
@@ -1530,9 +1812,10 @@ final class RecordingManager: @unchecked Sendable {
         )
     }
 
+    @MainActor
     func transcribeFile(_ url: URL, config: TranscriptionConfig? = nil, overwrite: Bool = false) {
         // If already in list, just transcribe it
-        if let existing = recentRecordings.first(where: { $0.url == url }) {
+        if let existing = recentRecordings.first(where: { Self.sameRecordingURL($0.url, url) }) {
             transcribeRecording(existing, config: config, overwrite: overwrite)
             return
         }
@@ -1726,7 +2009,15 @@ final class RecordingManager: @unchecked Sendable {
         guard currentSelectedMicDevice()?.uid == uid else { return }
         let frames = currentEffectiveMicLatencyFrames()
         writeQueue.async { [weak self] in
-            self?.effectiveMicAdvanceFrames = frames
+            guard let self else { return }
+            self.effectiveMicAdvanceFrames = frames
+            if self.writer != nil {
+                self.recordingMicAlignment.record(advanceFrames: frames)
+                self.selectionTimelineLock.withLock {
+                    self.selectionRevision &+= 1
+                    self.previewNeedsReset = true
+                }
+            }
         }
     }
 
@@ -1778,10 +2069,14 @@ final class RecordingManager: @unchecked Sendable {
         }
     }
 
+    @MainActor
     func renameRecording(_ recording: RecordingInfo, to newName: String) {
         guard !transcriptionService.isTranscribing else { return }
         let sanitized = Self.sanitizeRecordingName(newName)
         let oldURL = recording.url
+        let isLatestRecording = latestFinalizedDescriptor.map {
+            Self.sameRecordingURL($0.recording.url, oldURL)
+        } ?? false
         let dir = oldURL.deletingLastPathComponent()
         let ext = oldURL.pathExtension
 
@@ -1812,8 +2107,7 @@ final class RecordingManager: @unchecked Sendable {
         }
         if let split = recording.channelsAreSplit {
             Self.writeChannelSplit(split, for: newURL)
-        } else if let descriptor = latestFinalizedDescriptor,
-                  descriptor.recording.url == oldURL {
+        } else if let descriptor = latestFinalizedDescriptor, isLatestRecording {
             Self.writeChannelSplit(descriptor.split, for: newURL)
         }
 
@@ -1840,8 +2134,7 @@ final class RecordingManager: @unchecked Sendable {
         if let idx = recentRecordings.firstIndex(where: { $0.url == oldURL }) {
             recentRecordings[idx].url = newURL
         }
-        if var descriptor = latestFinalizedDescriptor,
-           descriptor.recording.url == oldURL {
+        if var descriptor = latestFinalizedDescriptor, isLatestRecording {
             descriptor.recording.url = newURL
             if let fingerprint = Self.fingerprint(for: newURL) {
                 latestFinalizedDescriptor = FinalizedRecordingDescriptor(
@@ -1866,7 +2159,7 @@ final class RecordingManager: @unchecked Sendable {
         nameHistory.removeAll { $0.caseInsensitiveCompare(name) == .orderedSame }
         nameHistory.insert(name, at: 0)
         if nameHistory.count > 50 { nameHistory = Array(nameHistory.prefix(50)) }
-        UserDefaults.standard.set(nameHistory, forKey: SettingsKey.recordingNameHistory)
+        defaults.set(nameHistory, forKey: SettingsKey.recordingNameHistory)
     }
 
     func nameSuggestions(for input: String) -> [String] {
@@ -1882,7 +2175,7 @@ final class RecordingManager: @unchecked Sendable {
     /// E.g. "2024-01-01_12-00-00_meeting" → ("2024-01-01_12-00-00", "meeting")
     static func parseFilenameParts(_ stem: String) -> (base: String, name: String) {
         // Match timestamp pattern: YYYY-MM-DD_HH-MM-SS
-        let pattern = #"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}"#
+        let pattern = #"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d+)?"#
         guard let range = stem.range(of: pattern, options: .regularExpression) else {
             return (stem, "")
         }
@@ -2240,7 +2533,7 @@ final class RecordingManager: @unchecked Sendable {
 
     // MARK: - Private
 
-    // Audio always flows to circular buffers (continuous waveform); also to pending when recording.
+    // Audio always flows to the rolling buffers and the independent live transcript.
 
     private func startAudioProcessingTimer() {
         let timer = DispatchSource.makeTimerSource(queue: audioProcessingQueue)
@@ -2256,6 +2549,14 @@ final class RecordingManager: @unchecked Sendable {
         let sysDrain = systemSampleHandoff.drain()
         if sysDrain.droppedSamples > 0 {
             logger.error("System audio handoff dropped \(sysDrain.droppedSamples) samples")
+            let drainedThrough = captureFrameNow()
+            captureLossLock.withLock {
+                if sysDrain.losses.isEmpty { systemCaptureLosses.recordUnlocated(through: drainedThrough) }
+                for loss in sysDrain.losses {
+                    if let range = loss.sourceRange { systemCaptureLosses.record(range) }
+                    else { systemCaptureLosses.recordUnlocated(through: drainedThrough) }
+                }
+            }
         }
         if !sysDrain.chunks.isEmpty {
             processSystemChunks(sysDrain.chunks, liveTranscriptCutoff: liveTranscriptCutoff)
@@ -2264,30 +2565,115 @@ final class RecordingManager: @unchecked Sendable {
         let micDrain = micSampleHandoff.drain()
         if micDrain.droppedSamples > 0 {
             logger.error("Mic audio handoff dropped \(micDrain.droppedSamples) samples")
+            let drainedThrough = captureFrameNow()
+            captureLossLock.withLock {
+                if micDrain.losses.isEmpty { micCaptureLosses.recordUnlocated(through: drainedThrough) }
+                for loss in micDrain.losses {
+                    if let range = loss.sourceRange { micCaptureLosses.record(range) }
+                    else { micCaptureLosses.recordUnlocated(through: drainedThrough) }
+                }
+            }
         }
         if !micDrain.chunks.isEmpty {
             processMicChunks(micDrain.chunks, liveTranscriptCutoff: liveTranscriptCutoff)
         }
+        if !sysDrain.chunks.isEmpty || !micDrain.chunks.isEmpty || sysDrain.droppedSamples > 0 || micDrain.droppedSamples > 0 {
+            inputSignalLock.withLock { _ = stopInputSignal?.signal() }
+        }
+        // Retain pre-roll loss history while recording holds are installed.
+        // Outside a recording, discard only losses older than the rolling data.
+        if systemBuffer.recordingRetentionError == .inactive,
+           micBuffer.recordingRetentionError == .inactive {
+            let retentionFrames = CaptureFrame((bufferDurationSeconds + Self.storageMarginSeconds) * AudioConstants.sampleRateInt)
+            let systemStart = systemBuffer.visibleRange.map { $0.end - retentionFrames }
+            let micStart = micBuffer.visibleRange.map { $0.end - retentionFrames }
+            captureLossLock.withLock {
+                if let systemStart { systemCaptureLosses.discardKnown(before: systemStart) }
+                if let micStart { micCaptureLosses.discardKnown(before: micStart - Self.micRetentionLookbehind) }
+            }
+        }
     }
 
     private func processSystemChunks(_ chunks: [AudioSampleChunk], liveTranscriptCutoff: Int64?) {
-        routeChunks(chunks, peakAccum: &systemPeakAccum,
-                    pendingArray: &pendingSystemChunks, buffer: systemBuffer)
+        recordUncertainChunkTiming(chunks, source: .system)
+        routeChunks(chunks, source: .system)
         if let stream = liveTranscriptCaptureStream {
             for chunk in chunks { stream.feedSystemAudio(chunk, before: liveTranscriptCutoff) }
         }
     }
 
     private func processMicChunks(_ chunks: [AudioSampleChunk], liveTranscriptCutoff: Int64?) {
-        routeChunks(chunks, peakAccum: &micPeakAccum,
-                    pendingArray: &pendingMicChunks, buffer: micBuffer)
+        recordUncertainChunkTiming(chunks, source: .mic)
+        routeChunks(chunks, source: .mic)
         if let stream = liveTranscriptCaptureStream {
             for chunk in chunks { stream.feedMicAudio(chunk, before: liveTranscriptCutoff) }
         }
     }
 
-    private func routeChunks(_ chunks: [AudioSampleChunk], peakAccum: inout Float,
-                             pendingArray: inout [AudioSampleChunk], buffer: CircularAudioBuffer) {
+    private enum CaptureSource { case system, mic }
+
+    private struct RecordingInputRange {
+        let source: CaptureSource
+        let raw: CaptureFrameRange
+        let logicalStart: CaptureFrame
+    }
+
+    private func requiredRecordingInputs(in range: CaptureFrameRange, micAdvanceFrames: Int) -> [RecordingInputRange]? {
+        let history = captureSourceLock.withLock { captureSourceTimeline }
+        guard let segments = history.segments(in: range) else { return nil }
+        var inputs: [RecordingInputRange] = []
+        let advance = CaptureFrame(micAdvanceFrames)
+        for segment in segments {
+            if segment.availability.system {
+                inputs.append(RecordingInputRange(source: .system, raw: segment.range, logicalStart: segment.range.start))
+            }
+            if segment.availability.mic {
+                let raw = CaptureFrameRange(segment.range.start + advance, segment.range.end + advance)
+                guard let rawSegments = history.segments(in: raw) else { return nil }
+                for rawSegment in rawSegments where rawSegment.availability.mic {
+                    inputs.append(RecordingInputRange(source: .mic, raw: rawSegment.range,
+                                                      logicalStart: rawSegment.range.start - advance))
+                }
+            }
+        }
+        return inputs
+    }
+
+    private func earliestRelevantCaptureLoss(in range: CaptureFrameRange, micAdvanceFrames: Int) -> CaptureFrame? {
+        guard !range.isEmpty else { return nil }
+        guard let inputs = requiredRecordingInputs(in: range, micAdvanceFrames: micAdvanceFrames) else { return range.start }
+        return captureLossLock.withLock {
+            inputs.compactMap { input -> CaptureFrame? in
+                let losses = input.source == .system ? systemCaptureLosses : micCaptureLosses
+                return losses.earliestOverlap(in: input.raw).map { input.logicalStart + ($0 - input.raw.start) }
+            }.min()
+        }
+    }
+
+    private func recordUncertainChunkTiming(_ chunks: [AudioSampleChunk], source: CaptureSource) {
+        guard chunks.contains(where: { !$0.timing.hostTimeIsReliable }) else { return }
+        // A synthesized timestamp cannot prove whether a sample fell before a
+        // Pause or Stop. Bound the uncertainty by the drain's host time rather
+        // than treating the guessed sample position as exact.
+        let now = captureFrameNow()
+        captureLossLock.withLock {
+            for chunk in chunks where !chunk.timing.hostTimeIsReliable {
+                let end = max(now, chunk.endFrame)
+                let range = CaptureFrameRange(0, end)
+                switch source {
+                case .system: systemCaptureLosses.record(range)
+                case .mic: micCaptureLosses.record(range)
+                }
+            }
+        }
+    }
+
+    private func routeChunks(_ chunks: [AudioSampleChunk], source: CaptureSource) {
+        // A synthesized capture time cannot prove whether audio belongs on
+        // either side of Pause or Stop. It remains available to the independent
+        // live transcript, but must never enter a recording or its partial file.
+        let chunks = chunks.filter { $0.timing.hostTimeIsReliable }
+        guard !chunks.isEmpty else { return }
         var peak: Float = 0
         for chunk in chunks {
             for sample in chunk.samples {
@@ -2295,13 +2681,21 @@ final class RecordingManager: @unchecked Sendable {
                 if a > peak { peak = a }
             }
         }
-        meterLock.lock()
-        if peak > peakAccum { peakAccum = peak }
-        meterLock.unlock()
+        meterLock.withLock {
+            switch source {
+            case .system: systemPeakAccum = max(systemPeakAccum, peak)
+            case .mic: micPeakAccum = max(micPeakAccum, peak)
+            }
+        }
 
         waveformTracker.feedPeak(peak)
 
+        let buffer = source == .system ? systemBuffer : micBuffer
         for chunk in chunks {
+            switch source {
+            case .system: recordOverlaps(of: chunk, in: buffer, received: &receivedSystemRanges, source: source)
+            case .mic: recordOverlaps(of: chunk, in: buffer, received: &receivedMicRanges, source: source)
+            }
             let nanos = UInt64(max(0, Double(chunk.endFrame) * 1_000_000_000.0
                 / AudioConstants.sampleRate))
             let endHostTime = AudioConvertNanosToHostTime(nanos)
@@ -2310,156 +2704,250 @@ final class RecordingManager: @unchecked Sendable {
             }
         }
 
-        pendingLock.lock()
-        if pendingActive {
-            pendingArray.append(contentsOf: chunks)
-        }
-        pendingLock.unlock()
     }
 
-    /// Called on writeQueue by the write timer — flushes pending samples to disk.
-    /// Uses timestamped chunks to avoid aligning sources by queue arrival time.
-    private func flushPendingSamples() {
-        pendingLock.lock()
-        let pendingSys = pendingSystemChunks
-        let pendingMic = pendingMicChunks
-        let recordingActive = pendingActive
-        pendingSystemChunks.removeAll(keepingCapacity: true)
-        pendingMicChunks.removeAll(keepingCapacity: true)
-        pendingLock.unlock()
-
-        // Compute combined peak amplitude for silence detection.
-        var flushPeak: Float = 0
-        if !pendingSys.isEmpty || !pendingMic.isEmpty {
-            for chunk in pendingSys + pendingMic {
-                for s in chunk.samples {
-                    let a = abs(s)
-                    if a > flushPeak { flushPeak = a }
+    private func recordOverlaps(of chunk: AudioSampleChunk, in buffer: CircularAudioBuffer,
+                                received: inout CaptureLossLedger, source: CaptureSource) {
+        let incoming = CaptureFrameRange(chunk.startFrame, chunk.endFrame)
+        for previous in received.ranges {
+            guard let previous else { continue }
+            let start = max(incoming.start, previous.start)
+            let end = min(incoming.end, previous.end)
+            guard start < end else { continue }
+            let overlap = CaptureFrameRange(start, end)
+            // The ring keeps the first delivery for a frame. An identical retry is
+            // harmless. Conflicting or no-longer-comparable PCM is ambiguous.
+            let prior = buffer.snapshot(range: overlap)
+            let offset = Int(start - incoming.start) * Self.ch
+            let count = overlap.count * Self.ch
+            if prior.range != overlap || !prior.samples.elementsEqual(chunk.samples[offset..<(offset + count)]) {
+                captureLossLock.withLock {
+                    if source == .system { systemCaptureLosses.record(overlap) }
+                    else { micCaptureLosses.record(overlap) }
                 }
             }
         }
+        received.record(incoming)
+        if buffer.recordingRetentionError == .inactive, let oldest = buffer.visibleRange?.start {
+            received.discardKnown(before: oldest)
+        }
+    }
 
-        let chunkStarts = (pendingSys + pendingMic).map(\.startFrame)
-        let chunkEnds = (pendingSys + pendingMic).map(\.endFrame)
-        let batchStart = chunkStarts.min()
-        let batchEnd = chunkEnds.max()
-        var includeBatch = recordingActive && batchEnd != nil
+    private struct RetainedRecordingAudio {
+        var system: [Float]
+        var mic: [Float]
+        var systemReads: [CaptureFrameRange] = []
+        var micReads: [CaptureFrameRange] = []
+    }
 
-        // Silence auto-pause remains independent from manual Pause, but its
-        // excluded source spans are now represented in the same EDL.
-        if silenceEnabled, recordingActive {
-            if flushPeak < silenceThresholdLocal {
-                let sysFrames = pendingSys.reduce(0) { $0 + $1.frameCount }
-                let micFrames = pendingMic.reduce(0) { $0 + $1.frameCount }
-                silenceSampleCount += max(sysFrames, micFrames)
-                if silenceSampleCount >= silenceSampleThreshold {
-                    if !silenceDetected {
-                        silenceDetected = true
-                        DispatchQueue.main.async { [weak self] in
-                            self?.isSilencePaused = true
-                        }
-                    }
-                    includeBatch = false
-                }
+    /// Both silence detection and packing see the same aligned source frames.
+    /// A snapshot can be clipped at either end or have an interior hole.
+    private func retainedRecordingAudio(in range: CaptureFrameRange) throws -> RetainedRecordingAudio {
+        guard let inputs = requiredRecordingInputs(in: range, micAdvanceFrames: effectiveMicAdvanceFrames) else {
+            throw RecordingError.inputNotCaughtUp
+        }
+        let zeros = [Float](repeating: 0, count: range.count * Self.ch)
+        var audio = RetainedRecordingAudio(system: zeros, mic: zeros)
+        for input in inputs {
+            let fromSystem = input.source == .system
+            let lost = captureLossLock.withLock {
+                (fromSystem ? systemCaptureLosses : micCaptureLosses).intersects(input.raw)
+            }
+            guard !lost else { throw RecordingError.captureLoss }
+            let buffer = fromSystem ? systemBuffer : micBuffer
+            let snapshot = try buffer.recordingSnapshot(range: input.raw).get()
+            guard snapshot.range == input.raw else { throw RecordingError.inputNotCaughtUp }
+            let start = Int(input.logicalStart - range.start) * Self.ch
+            let destination = start..<(start + snapshot.samples.count)
+            if fromSystem {
+                audio.system.replaceSubrange(destination, with: snapshot.samples)
+                audio.systemReads.append(input.raw)
             } else {
-                silenceSampleCount = 0
-                if silenceDetected {
-                    silenceDetected = false
-                    if let batchStart {
-                        selectionTimelineLock.withLock {
-                            selectionTimeline.beginLive(at: batchStart)
-                        }
-                    }
-                    DispatchQueue.main.async { [weak self] in
-                        self?.isSilencePaused = false
-                    }
-                }
+                audio.mic.replaceSubrange(destination, with: snapshot.samples)
+                audio.micReads.append(input.raw)
             }
         }
+        return audio
+    }
 
-        if includeBatch, let batchEnd {
-            selectionTimelineLock.withLock {
-                if let batchStart {
-                    selectionTimeline.rebaseEmptyLive(at: batchStart)
-                    if emittedThroughSourceFrame == nil {
-                        emittedThroughSourceFrame = batchStart
-                    }
-                }
-                selectionTimeline.extendLive(to: batchEnd)
-            }
-        } else if recordingActive, silenceDetected, let batchStart {
-            selectionTimelineLock.withLock {
-                selectionTimeline.closeLive(at: batchStart)
+    private struct RecordingBlock {
+        var kept: [CaptureFrameRange] = []
+        var samples: [Float] = []
+        var systemReads: [CaptureFrameRange] = []
+        var micReads: [CaptureFrameRange] = []
+    }
+
+    private func prepareRecordingBlock(_ slice: RecordingSelectionTimeline.Slice?,
+                                       filter: inout RecordingSilenceFilter?, preview: Bool) throws -> RecordingBlock {
+        guard let slice else { return RecordingBlock() }
+        let range = slice.range
+        if preview && !slice.detectSilence { return RecordingBlock(kept: [range]) }
+        let audio = try retainedRecordingAudio(in: range)
+        let kept = slice.detectSilence
+            ? filter?.keptRanges(in: range, system: audio.system, mic: audio.mic) ?? [range]
+            : [range]
+        guard !preview else { return RecordingBlock(kept: kept) }
+        // Remember reads even for verified silence. A subsequent conflicting
+        // delivery or a late loss report invalidates that decision too.
+        var block = RecordingBlock(kept: kept, systemReads: audio.systemReads, micReads: audio.micReads)
+        guard !kept.isEmpty else { return block }
+        let packed = splitEnabled ? Self.interleave(audio.system, audio.mic) : Self.mixStereo(audio.system, audio.mic)
+        if kept == [range] {
+            block.samples = packed
+        } else {
+            for part in kept {
+                let lower = Int(part.start - range.start) * Self.ch
+                let upper = Int(part.end - range.start) * Self.ch
+                block.samples.append(contentsOf: packed[lower..<upper])
             }
         }
+        return block
+    }
 
+    /// Runs on writeQueue. A missing frame leaves the cursor and filter state
+    /// untouched. Capture can fill that hole even after Pause, Resume, or Stop.
+    /// The preview is disposable. Only the encoder can reserve a source interval.
+    @discardableResult
+    private func processRecording(through cutoff: CaptureFrame, at now: CaptureFrame, preview: Bool) -> Bool {
+        guard let writer, writeError == nil else { return true }
+        while true {
+            let plan = selectionTimelineLock.withLock {
+                if preview && (previewNeedsReset || previewThrough < emittedThroughSourceFrame) {
+                    previewRanges.removeAll(keepingCapacity: true)
+                    previewThrough = emittedThroughSourceFrame
+                    previewFilter = encodingFilter
+                    previewNeedsReset = false
+                }
+                let start = preview ? previewThrough : emittedThroughSourceFrame
+                let end = min(cutoff, pendingStopFrame ?? cutoff, start + CaptureFrame(AudioConstants.sampleRateInt))
+                return (start: start, end: end, revision: selectionRevision, timeline: selectionTimeline)
+            }
+            guard plan.end > plan.start else { return true }
+            let slice = plan.timeline.recordingSlices(from: plan.start, to: plan.end, at: now).first
+            let end = slice?.range.end ?? plan.end
+            var filter = preview ? previewFilter : encodingFilter
+            let block: RecordingBlock
+            do {
+                block = try prepareRecordingBlock(slice, filter: &filter, preview: preview)
+            } catch {
+                if selectionTimelineLock.withLock({ selectionRevision != plan.revision }) { continue }
+                if preview { return false }
+                switch error {
+                case RecordingRetentionError.unavailableFrame, RecordingError.inputNotCaughtUp: return false
+                default: writeError = error; return true
+                }
+            }
+            let reserved = selectionTimelineLock.withLock {
+                guard plan.revision == selectionRevision else { return false }
+                if preview {
+                    for range in block.kept { RecordingSelectionTimeline.append(range, to: &previewRanges) }
+                    previewThrough = end
+                } else {
+                    // Bound subsequent handle edits before appending these samples.
+                    emittedThroughSourceFrame = end
+                    for range in block.kept { RecordingSelectionTimeline.append(range, to: &encodedRanges) }
+                    if let first = previewRanges.first, first.end <= end {
+                        previewRanges.removeFirst(previewRanges.prefix { $0.end <= end }.count)
+                    }
+                }
+                return true
+            }
+            guard reserved else { continue }
+            if preview {
+                previewFilter = filter
+                continue
+            }
+            encodingFilter = filter
+            captureLossLock.withLock {
+                for range in block.systemReads { writtenSystemRanges.record(range) }
+                for range in block.micReads { writtenMicRanges.record(range) }
+            }
+            do {
+                if !block.samples.isEmpty { try writer.append(samples: block.samples) }
+                systemRetentionCursor = max(systemRetentionCursor, end)
+                micRetentionCursor = max(micRetentionCursor, end - Self.micRetentionLookbehind)
+                guard systemBuffer.advanceRecordingRetention(to: systemRetentionCursor),
+                      micBuffer.advanceRecordingRetention(to: micRetentionCursor) else { throw RecordingRetentionError.inactive }
+            } catch {
+                writeError = error
+                return true
+            }
+        }
+    }
+
+    private func updateRecordingWriter() {
+        guard writer != nil, writeError == nil else { return }
         let visible = currentVisibleCaptureRange()
-        selectionTimelineLock.withLock {
-            selectionTimeline.advancePaused(to: visible.end)
+        let sample: (now: CaptureFrame, revision: UInt64)? = selectionTimelineLock.withLock {
+            guard pendingStopFrame == nil else { return nil }
+            let now = min(captureFrameNow(), visible.end)
+            selectionTimeline.extendLive(to: now)
+            selectionTimeline.advancePaused(to: max(now, emittedThroughSourceFrame))
+            return (now, selectionRevision)
         }
-        let safeCutoff = selectionTimelineLock.withLock {
-            waveformDisplayActive ? displayedVisibleStart : visible.start
+        guard let sample else { return }
+        processRecording(through: min(visible.start, sample.now), at: sample.now, preview: false)
+        guard encodingFilter != nil else { return }
+        let covered = processRecording(through: sample.now, at: sample.now, preview: true)
+        let silent = covered && previewFilter?.isPaused == true
+        if publishedSilence?.revision == sample.revision, publishedSilence?.paused == silent { return }
+        publishedSilence = (sample.revision, silent)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.state == .recording,
+                  self.selectionTimelineLock.withLock({ self.selectionRevision == sample.revision }) else { return }
+            if self.isSilencePaused != silent { self.isSilencePaused = silent }
         }
-        commitSelectedTimeline(upTo: safeCutoff)
     }
 
-    /// Append only source-time decisions that have left the visible waveform.
-    /// A two-second storage margin keeps those frames readable while this runs.
-    private func commitSelectedTimeline(upTo cutoff: CaptureFrame) {
-        guard let writer, writeError == nil else { return }
-        let snapshot = selectionTimelineLock.withLock {
-            (
-                selectionTimeline.selectedSlices(
-                    from: emittedThroughSourceFrame ?? cutoff,
-                    to: cutoff,
-                    at: currentVisibleCaptureRange().end
-                ),
-                emittedThroughSourceFrame
-            )
-        }
-        guard let cursor = snapshot.1, cutoff > cursor else { return }
-
-        do {
-            for selected in snapshot.0 {
-                try writer.append(samples: packedCaptureRange(selected))
+    /// Called with selectionTimelineLock held. The encoded prefix is final.
+    /// Only the editable tail uses the provisional silence decisions.
+    private func displayedRecordingRanges(at now: CaptureFrame) -> [CaptureFrameRange] {
+        var ranges = encodedRanges
+        var cursor = emittedThroughSourceFrame
+        if !previewNeedsReset, previewThrough > cursor, now > cursor {
+            for part in previewRanges where part.end > cursor && part.start < now {
+                RecordingSelectionTimeline.append(CaptureFrameRange(max(cursor, part.start), min(now, part.end)), to: &ranges)
             }
-            selectionTimelineLock.withLock {
-                emittedThroughSourceFrame = cutoff
+            cursor = previewThrough
+        }
+        for range in selectionTimeline.selectedSlices(from: cursor, to: now, at: now) {
+            RecordingSelectionTimeline.append(range, to: &ranges)
+        }
+        return ranges
+    }
+
+    /// An Out drag can restore the quiet tail after the last audible segment.
+    /// The implicit Out remains the command frame until delayed input is known.
+    private func displayedPauseOut(_ edit: RecordingSelectionTimeline.PauseEdit) -> CaptureFrame {
+        let frame = min(edit.out, edit.in)
+        guard !edit.outWasEdited, !previewNeedsReset,
+              max(previewThrough, emittedThroughSourceFrame) >= edit.commandFrame else { return frame }
+        if let part = previewRanges.last(where: { $0.start < frame && $0.end > emittedThroughSourceFrame }) {
+            return min(frame, part.end)
+        }
+        return encodedRanges.last(where: { $0.start < frame }).map { min(frame, $0.end) } ?? edit.minimumOut
+    }
+
+#if DEBUG
+    // Exercise the real timestamped handoff, retention, selection and writer
+    // without starting capture devices or installing process signal handlers.
+    func deliverRecordingInputForTesting(_ chunk: AudioSampleChunk, microphone: Bool = false) {
+        audioProcessingQueue.sync {
+            chunk.samples.withUnsafeBufferPointer {
+                (microphone ? micSampleHandoff : systemSampleHandoff).write($0, timing: chunk.timing)
             }
-        } catch {
-            writeError = error
+            flushAudioHandoffs()
         }
     }
 
-    private func packedCaptureRange(
-        _ range: CaptureFrameRange,
-        systemSnapshot: AudioBufferSnapshot? = nil,
-        micSnapshot: AudioBufferSnapshot? = nil,
-        split: Bool? = nil,
-        micAdvanceFrames: Int? = nil
-    ) -> [Float] {
-        guard !range.isEmpty else { return [] }
-        let systemSource = systemSnapshot ?? systemBuffer.snapshot(range: range)
-        let advance = micAdvanceFrames ?? effectiveMicAdvanceFrames
-        let micReadRange = CaptureFrameRange(
-            range.start + CaptureFrame(advance),
-            range.end + CaptureFrame(advance)
-        )
-        let rawMic = micSnapshot.map { alignedSnapshot($0, in: micReadRange) }
-            ?? micBuffer.snapshot(range: micReadRange)
-        let relabeledMic = AudioBufferSnapshot(
-            range: CaptureFrameRange(
-                rawMic.range.start - CaptureFrame(advance),
-                rawMic.range.end - CaptureFrame(advance)
-            ),
-            samples: rawMic.samples
-        )
-        let system = alignedSnapshot(systemSource, in: range).samples
-        let mic = alignedSnapshot(relabeledMic, in: range).samples
-        return (split ?? splitEnabled)
-            ? Self.interleave(system, mic)
-            : Self.mixStereo(system, mic)
+    func updateRecordingWriterForTesting() {
+        writeQueue.sync { updateRecordingWriter() }
     }
+
+    func reloadRecordingsForTesting() async {
+        await loadRecentRecordings(reset: true)
+    }
+#endif
 
     private func consumeMeterPeaks() -> (system: Float, mic: Float) {
         meterLock.lock()
@@ -2471,16 +2959,25 @@ final class RecordingManager: @unchecked Sendable {
         return (sys, mic)
     }
 
-    func startWaveformTimer() {
-        waveformTimer?.invalidate()
-        selectionTimelineLock.withLock { waveformDisplayActive = true }
-
-        // Seed immediately from circular buffers
-        updateWaveformFromBuffers()
-
-        waveformTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
-            self?.updateWaveformFromBuffers()
+    @MainActor
+    func startWaveformTimer(isVisible: @escaping @MainActor () -> Bool) {
+        // All MenuBarExtra hosts share this timer. One host disappearing must
+        // not stop updates for another host that remains visible.
+        guard waveformTimer == nil else {
+            updateWaveformDisplay(isVisible: isVisible())
+            return
         }
+        updateWaveformDisplay(isVisible: isVisible())
+        waveformTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.updateWaveformDisplay(isVisible: isVisible())
+            }
+        }
+    }
+
+    private func updateWaveformDisplay(isVisible: Bool) {
+        guard isVisible, state == .buffering || state == .recording || state == .paused else { return }
+        updateWaveformFromBuffers()
     }
 
     private func updateWaveformFromBuffers() {
@@ -2495,22 +2992,17 @@ final class RecordingManager: @unchecked Sendable {
         waveformAmplitudes = peaks
         waveformBarStates = states
         visibleCaptureRange = currentVisibleCaptureRange()
-        selectionTimelineLock.withLock {
-            displayedVisibleStart = visibleCaptureRange.start
-        }
         if state == .paused {
             selectionTimelineLock.withLock {
-                selectionTimeline.advancePaused(to: visibleCaptureRange.end)
+                selectionTimeline.advancePaused(to: max(min(visibleCaptureRange.end, captureFrameNow()), emittedThroughSourceFrame))
                 if let edit = selectionTimeline.pauseEdit {
-                    pausedSelectionRange = CaptureFrameRange(edit.out, edit.in)
+                    pausedSelectionRange = CaptureFrameRange(displayedPauseOut(edit), edit.in)
                 }
-                recordingSelectedRanges = selectionTimeline.selectedRanges(
-                    at: visibleCaptureRange.end
-                )
+                recordingSelectedRanges = displayedRecordingRanges(at: min(visibleCaptureRange.end, captureFrameNow()))
             }
         } else if state == .recording {
             recordingSelectedRanges = selectionTimelineLock.withLock {
-                selectionTimeline.selectedRanges(at: visibleCaptureRange.end)
+                displayedRecordingRanges(at: min(visibleCaptureRange.end, captureFrameNow()))
             }
         }
         updateFilledBarCount()
@@ -2519,10 +3011,11 @@ final class RecordingManager: @unchecked Sendable {
     private func currentVisibleCaptureRange() -> CaptureFrameRange {
         let system = systemBuffer.visibleRange
         let mic = micBuffer.visibleRange
+        let sources = captureSourceLock.withLock { captureSourceState }
         let storageRange: CaptureFrameRange
         switch (
-            systemCaptureEnabled ? system : nil,
-            micEnabled && micStatus == .active ? mic : nil
+            sources.systemCaptureEnabled ? system : nil,
+            sources.micEnabled && sources.micStatus == .active ? mic : nil
         ) {
         case let (.some(a), .some(b)): storageRange = commonRange(a, b)
         case let (.some(a), .none): storageRange = a
@@ -2539,6 +3032,19 @@ final class RecordingManager: @unchecked Sendable {
         )
     }
 
+    private func initialRecordingCaptureRange() -> CaptureFrameRange {
+        let sources = captureSourceLock.withLock { captureSourceState }
+        let ranges = [
+            sources.systemCaptureEnabled ? systemBuffer.visibleRange : nil,
+            sources.micEnabled && sources.micStatus == .active ? micBuffer.visibleRange : nil,
+        ].compactMap { $0 }
+        guard let start = ranges.map(\.start).min(), let end = ranges.map(\.end).max() else {
+            return CaptureFrameRange(0, 0)
+        }
+        let frames = CaptureFrame(bufferDurationSeconds * AudioConstants.sampleRateInt)
+        return CaptureFrameRange(max(start, end - frames), end)
+    }
+
     private func visibleRange(system: CaptureFrameRange, mic: CaptureFrameRange) -> CaptureFrameRange {
         if system.isEmpty { return mic }
         if mic.isEmpty { return system }
@@ -2548,23 +3054,6 @@ final class RecordingManager: @unchecked Sendable {
     private func commonRange(_ a: CaptureFrameRange, _ b: CaptureFrameRange) -> CaptureFrameRange {
         let start = max(a.start, b.start)
         return CaptureFrameRange(start, max(start, min(a.end, b.end)))
-    }
-
-    private func alignedSnapshot(_ source: AudioBufferSnapshot, in range: CaptureFrameRange) -> AudioBufferSnapshot {
-        let clipped = range.clamped(to: source.range)
-        var samples = [Float](repeating: 0, count: range.count * CircularAudioBuffer.channelsPerFrame)
-        guard !clipped.isEmpty else { return AudioBufferSnapshot(range: range, samples: samples) }
-        let sourceOffset = Int(clipped.start - source.range.start) * CircularAudioBuffer.channelsPerFrame
-        let destinationOffset = Int(clipped.start - range.start) * CircularAudioBuffer.channelsPerFrame
-        let count = clipped.count * CircularAudioBuffer.channelsPerFrame
-        samples[destinationOffset..<(destinationOffset + count)] = source.samples[sourceOffset..<(sourceOffset + count)]
-        return AudioBufferSnapshot(range: range, samples: samples)
-    }
-
-    func stopWaveformTimer() {
-        waveformTimer?.invalidate()
-        waveformTimer = nil
-        selectionTimelineLock.withLock { waveformDisplayActive = false }
     }
 
     private func startMic() async {
@@ -2594,10 +3083,16 @@ final class RecordingManager: @unchecked Sendable {
 
     private enum RecordingError: Error, LocalizedError {
         case noWriter
+        case captureLoss
+        case inputNotCaughtUp
+        case noSelectedAudio
 
         var errorDescription: String? {
             switch self {
             case .noWriter: return "No active writer"
+            case .captureLoss: return "Some selected audio was lost or has ambiguous capture timestamps."
+            case .inputNotCaughtUp: return "An audio input did not provide the selected recording before the capture deadline."
+            case .noSelectedAudio: return "No audio was captured in the selected recording range."
             }
         }
     }
