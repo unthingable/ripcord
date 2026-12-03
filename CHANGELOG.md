@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.15.0] - 2026-12-03
+
+### Changed
+  * Update FluidAudio and improve live transcription reliability.
+  * Refine recording name autocomplete.
+
+### Fixed
+  * Reduce idle CPU use when the menu bar panel is closed.
+  * Improve audio preservation across recording, pause, resume, and source timing changes; report detected missing audio.
+  * Correct capture clock drift and reduce audio handoff contention.
+  * Protect finalized recording edits and avoid overwriting existing recordings.
+  * Detect microphone device stream changes and stabilize recording name input.
+  * Filter silent spans from split-channel diarization.
+
 ## [0.14.2] - 2026-10-09
 
 ### Changed
