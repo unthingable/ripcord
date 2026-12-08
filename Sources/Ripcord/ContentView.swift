@@ -49,6 +49,8 @@ struct ContentView: View {
     }
 
     @Bindable var manager: RecordingManager
+    var updateChecker: UpdateChecker
+    @State private var showUpdatePopover = false
 
     @State private var transcribeTarget: RecordingInfo?
     @State private var postRecordingTranscriptionTarget: RecordingInfo?
@@ -97,6 +99,7 @@ struct ContentView: View {
             .onAppear {
                 setupGlobalHotkey()
                 manager.refreshSystemMicMode()
+                updateChecker.checkIfNeeded()
             }
             .onChange(of: manager.pendingPostRecordingTranscription?.url) { _, newURL in
                 guard newURL != nil,
@@ -462,6 +465,23 @@ struct ContentView: View {
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             .accessibilityLabel("Settings")
+            if updateChecker.shouldShowBadge || updateChecker.installState != .idle {
+                Button {
+                    showUpdatePopover = true
+                } label: {
+                    Text(updateChecker.installState.isInstalling ? "Updating…" : "↑ \(updateChecker.availableUpdate ?? "Update")")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .instantPopover(isPresented: $showUpdatePopover, arrowEdge: .bottom, onWindow: captureMenuBarWindow) {
+                    UpdatePopover(checker: updateChecker, manager: manager) {
+                        showUpdatePopover = false
+                    }
+                }
+            }
         }
     }
 
@@ -2474,7 +2494,7 @@ private struct LatencyControlPanel: View {
     }
 }
 
-private extension View {
+extension View {
     func instantPopover<PopoverContent: View>(
         isPresented: Binding<Bool>,
         arrowEdge: Edge,

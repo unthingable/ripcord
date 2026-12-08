@@ -42,6 +42,7 @@ struct SettingsView: View {
     @State private var modelsExpanded = false
     @State private var speakersExpanded = false
     @State private var advancedExpanded = false
+    @State private var showUpdatePopover = false
 
     private var isRecording: Bool {
         manager.state == .recording || manager.state == .paused || manager.isFinalizingRecording
@@ -254,13 +255,16 @@ struct SettingsView: View {
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                     Button("\(update) available") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(updateChecker.installCommand, forType: .string)
+                        showUpdatePopover = true
                     }
                     .buttonStyle(.plain)
                     .font(.caption2)
                     .foregroundStyle(.blue)
-                    .help("Click to copy install command")
+                    .instantPopover(isPresented: $showUpdatePopover, arrowEdge: .top) {
+                        UpdatePopover(checker: updateChecker, manager: manager) {
+                            showUpdatePopover = false
+                        }
+                    }
                 }
             }
             .padding(8)

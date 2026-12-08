@@ -51,7 +51,7 @@ struct RipcordApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            ContentView(manager: manager)
+            ContentView(manager: manager, updateChecker: updateChecker)
         } label: {
             Image(nsImage: menubarIcon)
                 .accessibilityElement(children: .ignore)
@@ -87,22 +87,22 @@ struct RipcordApp: App {
     }
 
     private var menuBarAccessibilityState: String {
+        let state: String
         switch manager.state {
         case .starting:
-            return "Starting"
+            state = "Starting"
         case .buffering:
-            if manager.liveTranscriptIsActive { return "Buffering audio; Live Transcript active" }
-            if manager.liveTranscriptEnabled && manager.liveTranscriptStream != nil {
-                return "Buffering audio; Live Transcript stopped"
-            }
-            return "Buffering audio"
+            if manager.liveTranscriptIsActive { state = "Buffering audio; Live Transcript active" }
+            else if manager.liveTranscriptEnabled && manager.liveTranscriptStream != nil { state = "Buffering audio; Live Transcript stopped" }
+            else { state = "Buffering audio" }
         case .recording:
-            return manager.isSilencePaused ? "Recording; paused for silence" : "Recording"
+            state = manager.isSilencePaused ? "Recording; paused for silence" : "Recording"
         case .paused:
-            return "Recording paused"
+            state = "Recording paused"
         case .error(let message):
-            return "Error: \(message)"
+            state = "Error: \(message)"
         }
+        return updateChecker.shouldShowBadge ? "\(state); Update available" : state
     }
 
     private func statusSymbol(_ name: String, tint: NSColor) -> NSImage {
@@ -142,6 +142,10 @@ struct RipcordApp: App {
             symbol.draw(in: symbolRect)
             tint.set()
             symbolRect.fill(using: .sourceAtop)
+            if updateChecker.shouldShowBadge {
+                NSColor.systemBlue.setFill()
+                NSBezierPath(ovalIn: NSRect(x: 12.5, y: 12.5, width: 4.5, height: 4.5)).fill()
+            }
             return true
         }
         image.isTemplate = false
