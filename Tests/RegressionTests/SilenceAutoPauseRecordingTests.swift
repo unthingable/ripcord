@@ -131,7 +131,7 @@ final class SilenceAutoPauseRecordingTests: XCTestCase {
         XCTAssertEqual(totals.gaps, 2)
         XCTAssertEqual(totals.frames, 4_800)
         XCTAssertEqual(f.manager.recordingCaptureWarning,
-                       "Audio capture lost in 2 gap(s), 0.10 seconds total.")
+                       "Audio capture loss: 2 exact gap(s), 0.10 seconds total.")
     }
 
     func testFatalAppendErrorStopsRecordingAndSurfacesFailure() async throws {
@@ -168,6 +168,24 @@ final class SilenceAutoPauseRecordingTests: XCTestCase {
         XCTAssertEqual(saved.inputFrames, 244_800, accuracy: 1)
         XCTAssertGreaterThan(saved.tone(800), 0.4)
         XCTAssertNotNil(f.manager.recordingCaptureWarning)
+    }
+
+    func testStalledRequiredInputDoesNotExhaustHealthyInputsRetention() async throws {
+        let f = try Fixture(.wav, mic: true, timeout: 0.15)
+        defer { f.removeFiles() }
+        f.manager.silenceAutoPauseEnabled = false
+        f.start()
+        // The microphone delivers only pre-roll. System audio continues beyond
+        // the ring's 30-second retention horizon.
+        f.send(0..<1_500_000, tone: 800)
+        f.clock.set(1_500_000)
+        f.manager.updateRecordingWriterForTesting()
+        f.manager.stopRecording()
+        let saved = try await f.decoded()
+        XCTAssertGreaterThan(saved.inputFrames, 1_400_000)
+        XCTAssertGreaterThan(saved.tone(800, channel: 0), 0.4)
+        XCTAssertNotNil(f.manager.recordingCaptureWarning)
+        XCTAssertEqual(f.manager.state, .buffering)
     }
 
     func testLateBeginningOfTheSecondInputCanCompleteSelectedPreRoll() async throws {

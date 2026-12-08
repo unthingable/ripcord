@@ -136,6 +136,73 @@ final class SilenceAutoStopTests: XCTestCase {
         XCTAssertGreaterThan(info.duration, 0)
     }
 
+    func testThresholdChangesKeepAutoPauseAndAutoStopInAgreement() async throws {
+        let f = try Fixture(mic: false)
+        defer { f.removeFiles() }
+        f.manager.silenceAutoPauseEnabled = true
+        f.manager.silenceTimeoutSeconds = 0.2
+        f.manager.updateSilenceAutoStopSeconds(2)
+        f.manager.updateSilenceThreshold(0.5)
+        f.start()
+
+        // This level is audible at the lowered threshold and resets both timers.
+        f.manager.updateSilenceThreshold(0.05)
+        f.send(0..<48_000, tone: 800, amplitude: 0.2)
+        f.clock.set(48_000)
+        f.manager.updateRecordingWriterForTesting()
+        XCTAssertFalse(f.manager.isSilencePaused)
+        XCTAssertFalse(f.manager.checkSilenceAutoStopIfNeeded())
+
+        // Raising the threshold makes the same level silent to both systems.
+        f.manager.updateSilenceThreshold(0.5)
+        f.send(48_000..<72_000, tone: 800, amplitude: 0.2)
+        f.clock.set(72_000)
+        f.manager.updateRecordingWriterForTesting()
+        try await f.waitForCondition { f.manager.isSilencePaused }
+        XCTAssertTrue(f.manager.isSilencePaused)
+        XCTAssertFalse(f.manager.checkSilenceAutoStopIfNeeded())
+
+        f.send(72_000..<144_000, tone: 800, amplitude: 0.2)
+        f.clock.set(144_000)
+        XCTAssertTrue(f.manager.checkSilenceAutoStopIfNeeded())
+        _ = try await f.waitForSavedRecording()
+        XCTAssertEqual(f.manager.state, .buffering)
+    }
+
+    func testPendingAudibleHandoffIsDrainedBeforeAutoStopDecision() async throws {
+        let f = try Fixture(mic: false)
+        defer { f.removeFiles() }
+        f.manager.silenceAutoPauseEnabled = false
+        f.manager.updateSilenceAutoStopSeconds(2)
+        f.start()
+        f.send(0..<96_000)
+        f.clock.set(96_000)
+        f.manager.updateRecordingWriterForTesting()
+        f.clock.set(191_999)
+        let pending = f.makeChunk(191_500..<192_000, tone: 800, amplitude: 0.4)
+        f.manager.queueRecordingInputForTesting(pending)
+        f.clock.set(192_000)
+        XCTAssertFalse(f.manager.checkSilenceAutoStopIfNeeded())
+        XCTAssertEqual(f.manager.state, .recording)
+        f.manager.stopRecording()
+        _ = try await f.waitForSavedRecording()
+    }
+
+    func testUncertainOverflowBoundsDoNotBecomeExactLostSeconds() async throws {
+        let f = try Fixture(mic: false)
+        defer { f.removeFiles() }
+        f.manager.silenceAutoPauseEnabled = false
+        f.start()
+        f.send(0..<48_000, tone: 800, amplitude: 0.2)
+        // Keep exact, valid PCM while adding an overflow-style conservative bound.
+        f.manager.recordCaptureLossForTesting(CaptureFrameRange(0, 1_000_000_000), uncertain: true)
+        f.clock.set(48_000)
+        f.manager.stopRecording()
+        _ = try await f.waitForSavedRecording()
+        XCTAssertEqual(f.manager.recordingCaptureWarning,
+                       "Audio capture loss: no exact duration available; plus 1 uncertain/overflow bound(s).")
+    }
+
     // 5. Manual .paused state auto-stops after silenceAutoStopSeconds and sets the paused notice.
     func testManualPausedStateAutoStopsAndSetsPausedNotice() async throws {
         let f = try Fixture()
@@ -312,6 +379,20 @@ final class SilenceAutoStopTests: XCTestCase {
                     microphone: mic
                 )
             }
+        }
+
+        func makeChunk(_ range: Range<Int>, tone: Double, amplitude: Double) -> AudioSampleChunk {
+            var samples = [Float]()
+            for frame in range {
+                let value = Float(amplitude * sin(2 * .pi * tone * Double(frame) / 48_000))
+                samples.append(value)
+                samples.append(value)
+            }
+            let timing = AudioSampleTiming(
+                hostTime: AudioSampleTiming.hostTime(atFrame: at(range.lowerBound)),
+                sampleTime: Double(at(range.lowerBound)), sampleRate: 48_000, channelsPerFrame: 2
+            )
+            return AudioSampleChunk(samples: samples, timing: timing)
         }
 
         func waitForCondition(_ predicate: () -> Bool) async throws {

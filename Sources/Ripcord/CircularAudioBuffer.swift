@@ -228,7 +228,7 @@ final class CircularAudioBuffer: @unchecked Sendable {
     func recordingSnapshot(range requested: CaptureFrameRange, fillMissing: Bool = false) -> Result<AudioBufferSnapshot, RecordingRetentionError> {
         lock.withLock {
             guard let recordingRetention else { return .failure(.inactive) }
-            if let failure = recordingRetention.failure { return .failure(failure) }
+            if !fillMissing, let failure = recordingRetention.failure { return .failure(failure) }
             if fillMissing {
                 guard requested.start >= recordingRetention.start else { return .failure(.unavailableFrame(requested.start)) }
                 let bytesPerFrame = MemoryLayout<Float>.stride * Self.channelsPerFrame

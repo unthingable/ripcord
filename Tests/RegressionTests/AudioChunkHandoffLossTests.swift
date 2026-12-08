@@ -1,5 +1,6 @@
 import CoreAudio
 import Dispatch
+import Darwin
 import XCTest
 @testable import Ripcord
 
@@ -254,6 +255,60 @@ final class AudioChunkHandoffLossTests: XCTestCase {
             XCTAssertEqual(chunk.startFrame, 40_000 + Int64(index * 2))
             XCTAssertEqual(chunk.samples, [Float](repeating: Float(index), count: 4))
         }
+    }
+
+    func testSmallSPSCBufferWrapsWithPayloadIntegrityAndExactAccounting() {
+        let count = 20_000
+        let handoff = AudioChunkHandoff(capacityFrames: 8, descriptorCapacity: 4, lossCapacity: 64)
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            for index in 0..<count {
+                Self.writePattern(handoff, index: index)
+                if index.isMultiple(of: 3) { sched_yield() }
+            }
+            done.signal()
+        }
+
+        var seen = Set<Int>()
+        var accepted = 0
+        var rejected = 0
+        var lastIndex = -1
+        while done.wait(timeout: .now()) == .timedOut {
+            let drained = handoff.drain()
+            rejected += drained.droppedSamples / 4
+            for chunk in drained.chunks {
+                let index = Int((chunk.startFrame - 100_000) / 2)
+                XCTAssertGreaterThan(index, lastIndex)
+                XCTAssertTrue(seen.insert(index).inserted)
+                XCTAssertEqual(chunk.samples, Self.pattern(index: index))
+                lastIndex = index
+                accepted += 1
+            }
+            sched_yield()
+        }
+        let final = handoff.drain()
+        rejected += final.droppedSamples / 4
+        for chunk in final.chunks {
+            let index = Int((chunk.startFrame - 100_000) / 2)
+            XCTAssertGreaterThan(index, lastIndex)
+            XCTAssertTrue(seen.insert(index).inserted)
+            XCTAssertEqual(chunk.samples, Self.pattern(index: index))
+            lastIndex = index
+            accepted += 1
+        }
+        XCTAssertEqual(accepted + rejected, count)
+        XCTAssertEqual(seen.count, accepted)
+        XCTAssertTrue(handoff.drain().losses.isEmpty)
+    }
+
+    private static func writePattern(_ handoff: AudioChunkHandoff, index: Int) {
+        pattern(index: index).withUnsafeBufferPointer {
+            handoff.write($0, timing: timing(at: 100_000 + Int64(index * 2)))
+        }
+    }
+
+    private static func pattern(index: Int) -> [Float] {
+        [Float(index), -Float(index), Float(index) + 0.25, -Float(index) - 0.25]
     }
 
     private static func write(_ handoff: AudioChunkHandoff, at frame: Int64,

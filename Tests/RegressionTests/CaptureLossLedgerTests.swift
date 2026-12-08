@@ -41,5 +41,19 @@ final class CaptureLossLedgerTests: XCTestCase {
         XCTAssertFalse(ledger.intersects(CaptureFrameRange(101, 102)))
         ledger.discardKnown(before: 101)
         XCTAssertTrue(ledger.ranges.isEmpty)
+        XCTAssertTrue(ledger.uncertainRanges.isEmpty)
+    }
+
+    func testUncertainRecordsRespectCapacityAndDeduplicateNil() {
+        var ledger = CaptureLossLedger(capacity: 2)
+        ledger.record(CaptureFrameRange(10, 20), isUncertain: true)
+        ledger.record(CaptureFrameRange(30, 40), isUncertain: true)
+        ledger.record(CaptureFrameRange(50, 60), isUncertain: true)
+        XCTAssertEqual(ledger.uncertainRanges.count, 1)
+        XCTAssertEqual(ledger.uncertainRanges.first ?? nil, CaptureFrameRange(10, 60))
+
+        ledger.record(nil, isUncertain: true)
+        ledger.record(nil, isUncertain: true)
+        XCTAssertEqual(ledger.uncertainRanges.filter { $0 == nil }.count, 1)
     }
 }

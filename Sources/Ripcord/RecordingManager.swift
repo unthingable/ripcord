@@ -337,7 +337,7 @@ final class RecordingManager: @unchecked Sendable {
     private var writer: AudioFileWriter?  // Only accessed on writeQueue
     private var writeError: Error?         // Only accessed on writeQueue
 #if DEBUG
-    private var captureLossTotalsForTesting: (gaps: Int, frames: Int)?
+    private var captureLossTotalsForTesting: (gaps: Int, frames: Int, uncertainGaps: Int)?
 #endif
     private var writeTimer: DispatchSourceTimer?  // Only accessed on writeQueue
 
@@ -1101,6 +1101,12 @@ final class RecordingManager: @unchecked Sendable {
         guard silenceAutoStopSeconds > 0,
               (state == .recording || state == .paused),
               !isFinalizingRecording else { return false }
+        // A callback may already have published speech while its handoff is
+        // still waiting for the audio-processing queue. Drain before deciding.
+        if state == .recording { audioProcessingQueue.sync { flushAudioHandoffs() } }
+        guard silenceAutoStopSeconds > 0,
+              (state == .recording || state == .paused),
+              !isFinalizingRecording else { return false }
         let timeoutFrames = CaptureFrame(silenceAutoStopSeconds) * CaptureFrame(AudioConstants.sampleRateInt)
         let now = captureFrameNow()
         let (lastAudible, pausedAt) = silenceFailsafeLock.withLock {
@@ -1248,23 +1254,34 @@ final class RecordingManager: @unchecked Sendable {
                 let totals = self.captureLossLock.withLock {
                     var total = 0
                     var count = 0
+                    var uncertain = 0
                     for (written, losses) in [(self.writtenSystemRanges, self.systemCaptureLosses), (self.writtenMicRanges, self.micCaptureLosses)] {
                         var selected = CaptureLossLedger()
                         for range in written.ranges.compactMap({ $0 }) {
-                            for overlap in losses.overlaps(in: range) { selected.record(overlap) }
+                            for overlap in losses.overlapsWithCertainty(in: range) {
+                                selected.record(overlap.range, isUncertain: overlap.isUncertain)
+                            }
                         }
                         for range in selected.ranges.compactMap({ $0 }) {
                             count += 1
                             total += range.count
                         }
+                        for _ in selected.uncertainRanges {
+                            uncertain += 1
+                            // Uncertain bounds are deliberately excluded from exact duration totals.
+                        }
                     }
-                    return (count, total)
+                    return (count, total, uncertain)
                 }
 #if DEBUG
-                self.captureLossTotalsForTesting = (totals.0, totals.1)
+                self.captureLossTotalsForTesting = (totals.0, totals.1, totals.2)
 #endif
-                if totals.0 > 0 {
-                    captureWarning = String(format: "Audio capture lost in %d gap(s), %.2f seconds total.", totals.0, Double(totals.1) / AudioConstants.sampleRate)
+                if totals.0 > 0 || totals.2 > 0 {
+                    let exact = totals.0 > 0
+                        ? String(format: "%d exact gap(s), %.2f seconds total", totals.0, Double(totals.1) / AudioConstants.sampleRate)
+                        : "no exact duration available"
+                    let approximate = totals.2 > 0 ? "; plus \(totals.2) uncertain/overflow bound(s)" : ""
+                    captureWarning = "Audio capture loss: \(exact)\(approximate)."
                 }
                 let systemError = self.systemBuffer.endRecordingRetention()
                 let micError = self.micBuffer.endRecordingRetention()
@@ -1830,7 +1847,22 @@ final class RecordingManager: @unchecked Sendable {
         silenceFailsafeLock.withLock {
             silenceThresholdSnapshot = value
         }
+        writeQueue.sync {
+            self.encodingFilter = Self.rethreshold(self.encodingFilter, to: value)
+            self.previewFilter = Self.rethreshold(self.previewFilter, to: value)
+        }
         defaults.set(value, forKey: SettingsKey.silenceThreshold)
+    }
+
+    private static func rethreshold(_ filter: RecordingSilenceFilter?, to threshold: Float) -> RecordingSilenceFilter? {
+        guard let filter else { return nil }
+        var updated = RecordingSilenceFilter(threshold: threshold, timeoutFrames: filter.timeoutFrames)
+        if filter.isPaused {
+            let count = filter.timeoutFrames
+            let silence = [Float](repeating: 0, count: count * CircularAudioBuffer.channelsPerFrame)
+            _ = updated.keptRanges(in: CaptureFrameRange(0, CaptureFrame(count)), system: silence, mic: silence)
+        }
+        return updated
     }
 
     func updateSilenceTimeout(_ value: Double) {
@@ -2662,7 +2694,7 @@ final class RecordingManager: @unchecked Sendable {
                 if sysDrain.losses.isEmpty { systemCaptureLosses.recordUnlocated(through: drainedThrough) }
                 for loss in sysDrain.losses {
                     logger.error("Capture loss source=system reason=\(String(describing: loss.reason)) range=\(String(describing: loss.sourceRange)) samples=\(loss.droppedSamples)")
-                    if let range = loss.sourceRange { systemCaptureLosses.record(range) }
+                    if let range = loss.sourceRange { systemCaptureLosses.record(range, isUncertain: loss.isUncertain) }
                     else { systemCaptureLosses.recordUnlocated(through: drainedThrough) }
                 }
             }
@@ -2679,7 +2711,7 @@ final class RecordingManager: @unchecked Sendable {
                 if micDrain.losses.isEmpty { micCaptureLosses.recordUnlocated(through: drainedThrough) }
                 for loss in micDrain.losses {
                     logger.error("Capture loss source=mic reason=\(String(describing: loss.reason)) range=\(String(describing: loss.sourceRange)) samples=\(loss.droppedSamples)")
-                    if let range = loss.sourceRange { micCaptureLosses.record(range) }
+                    if let range = loss.sourceRange { micCaptureLosses.record(range, isUncertain: loss.isUncertain) }
                     else { micCaptureLosses.recordUnlocated(through: drainedThrough) }
                 }
             }
@@ -2882,7 +2914,12 @@ final class RecordingManager: @unchecked Sendable {
             // cannot fill its holes in that window. Release the writer rather
             // than letting retained PCM accumulate until the hold overruns.
             let agedOut = visible.map { input.raw.end <= $0.start } ?? false
-            let canFill = fillMissing || agedOut || (!losses.isEmpty && (visible?.end ?? 0) >= input.raw.end)
+            let staleAfterFrames = CaptureFrame(AudioConstants.sampleRateInt)
+            let now = captureFrameNow()
+            let staleDeadline = input.raw.end.addingReportingOverflow(staleAfterFrames)
+            let sourceStale = (visible?.end ?? 0) < input.raw.end
+                && !staleDeadline.overflow && now >= staleDeadline.partialValue
+            let canFill = fillMissing || agedOut || sourceStale || (!losses.isEmpty && (visible?.end ?? 0) >= input.raw.end)
             let snapshot = try buffer.recordingSnapshot(range: input.raw, fillMissing: canFill).get()
             guard snapshot.range == input.raw else { throw RecordingError.inputNotCaughtUp }
             if !snapshot.missing.isEmpty {
@@ -3019,15 +3056,27 @@ final class RecordingManager: @unchecked Sendable {
     private func updateRecordingWriter() {
         guard writer != nil, writeError == nil else { return }
         let visible = currentVisibleCaptureRange()
+        let sources = captureSourceLock.withLock { captureSourceState }
+        let sourceEnds = [
+            sources.systemCaptureEnabled ? systemBuffer.visibleRange?.end : nil,
+            sources.micEnabled && sources.micStatus == .active ? micBuffer.visibleRange?.end : nil,
+        ].compactMap { $0 }
+        let progressEnd = sourceEnds.max() ?? visible.end
+        let sourceGap = (sourceEnds.max() ?? 0) - (sourceEnds.min() ?? 0)
+        let staleSourceProgress = sourceEnds.count > 1
+            && sourceGap > CaptureFrame(AudioConstants.sampleRateInt)
+            ? max(visible.start, progressEnd - CaptureFrame(bufferDurationSeconds * AudioConstants.sampleRateInt))
+            : visible.start
+        let writerThrough = staleSourceProgress
         let sample: (now: CaptureFrame, revision: UInt64)? = selectionTimelineLock.withLock {
             guard pendingStopFrame == nil else { return nil }
-            let now = min(captureFrameNow(), visible.end)
+            let now = min(captureFrameNow(), max(visible.end, writerThrough))
             selectionTimeline.extendLive(to: now)
             selectionTimeline.advancePaused(to: max(now, emittedThroughSourceFrame))
             return (now, selectionRevision)
         }
         guard let sample else { return }
-        processRecording(through: min(visible.start, sample.now), at: sample.now, preview: false)
+        processRecording(through: min(writerThrough, sample.now), at: sample.now, preview: false)
         if writeError != nil {
             // Stop on the main thread through the normal finalization path. The
             // write queue keeps the original error for partial-file handling.
@@ -3092,6 +3141,18 @@ final class RecordingManager: @unchecked Sendable {
         }
     }
 
+    func queueRecordingInputForTesting(_ chunk: AudioSampleChunk, microphone: Bool = false) {
+        audioProcessingQueue.sync {
+            chunk.samples.withUnsafeBufferPointer {
+                (microphone ? micSampleHandoff : systemSampleHandoff).write($0, timing: chunk.timing)
+            }
+        }
+    }
+
+    func recordCaptureLossForTesting(_ range: CaptureFrameRange, uncertain: Bool) {
+        captureLossLock.withLock { systemCaptureLosses.record(range, isUncertain: uncertain) }
+    }
+
     func updateRecordingWriterForTesting() {
         writeQueue.sync { updateRecordingWriter() }
     }
@@ -3100,7 +3161,7 @@ final class RecordingManager: @unchecked Sendable {
         writeQueue.sync { writer?.appendErrorForTesting = error }
     }
 
-    func recordingCaptureLossTotalsForTesting() -> (gaps: Int, frames: Int)? {
+    func recordingCaptureLossTotalsForTesting() -> (gaps: Int, frames: Int, uncertainGaps: Int)? {
         writeQueue.sync { captureLossTotalsForTesting }
     }
 
