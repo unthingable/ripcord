@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.16.0] - 2026-12-08
+
+### Added
+  * Automatically stop and cleanly save recordings after a configurable period of silence or manual pause (default 30 min, configurable in Settings → Silence Detection), with a dismissible inline notice.
+
+### Changed
+  * Enable silence auto-pause by default.
+
+### Fixed
+  * Preserve recordings on capture loss and make audio sample handoff lock-free.
+
 ## [0.15.0] - 2026-12-03
 
 ### Changed
