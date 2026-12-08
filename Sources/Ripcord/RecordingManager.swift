@@ -90,6 +90,7 @@ enum SettingsKey {
     static let silenceAutoPauseEnabled = "ripcord.silenceAutoPauseEnabled"
     static let silenceThreshold = "ripcord.silenceThreshold"
     static let silenceTimeoutSeconds = "ripcord.silenceTimeoutSeconds"
+    static let silenceAutoStopSeconds = "ripcord.silenceAutoStopSeconds"
     static let transcriptFormat = "ripcord.transcriptFormat"
     static let removeFillerWords = "ripcord.removeFillerWords"
     static let diarizationQuality = "ripcord.diarizationQuality"
@@ -150,6 +151,7 @@ final class RecordingManager: @unchecked Sendable {
 
     var state: AppState = .starting
     var recordingCaptureWarning: String?
+    var autoStopNotice: String?
     private var initialStartupLaunched = false
     @ObservationIgnored private let bufferDurationLock = NSLock()
     @ObservationIgnored private var storedBufferDurationSeconds: Int = 300
@@ -235,9 +237,10 @@ final class RecordingManager: @unchecked Sendable {
     var isFinalizingRecording = false
     private var postRecordingTranscriptionPromptOwner: UUID?
     var transcriptionConfig: TranscriptionConfig = TranscriptionConfig()
-    var silenceAutoPauseEnabled: Bool = false
+    var silenceAutoPauseEnabled: Bool = true
     var silenceThreshold: Float = 0.01
     var silenceTimeoutSeconds: Double = 3.0
+    var silenceAutoStopSeconds: Int = 1800
     var isSilencePaused: Bool = false
     var filePrefix: String = "ripcord"
     var recordingName: String = ""
@@ -383,6 +386,13 @@ final class RecordingManager: @unchecked Sendable {
     private var micPeakAccum: Float = 0
     private let meterLock = NSLock()
 
+    // Silence auto-stop failsafe state (shared between main thread and audioProcessingQueue)
+    @ObservationIgnored private let silenceFailsafeLock = NSLock()
+    @ObservationIgnored private var lastAudibleFrame: CaptureFrame?
+    @ObservationIgnored private var pausedAtFrame: CaptureFrame?
+    @ObservationIgnored private var isActivelyRecording: Bool = false
+    @ObservationIgnored private var silenceThresholdSnapshot: Float = 0.01
+
     // Elapsed timer — only accessed from main thread
     private var recordingStartTime: Date?
     private var elapsedTimer: Timer?
@@ -479,7 +489,7 @@ final class RecordingManager: @unchecked Sendable {
                 : .none
         }
 
-        // Load silence auto-pause settings
+        // Load silence auto-pause and auto-stop settings
         if defaults.object(forKey: SettingsKey.silenceAutoPauseEnabled) != nil {
             silenceAutoPauseEnabled = defaults.bool(forKey: SettingsKey.silenceAutoPauseEnabled)
         }
@@ -487,9 +497,15 @@ final class RecordingManager: @unchecked Sendable {
         if savedThreshold > 0 {
             silenceThreshold = savedThreshold
         }
+        silenceFailsafeLock.withLock {
+            silenceThresholdSnapshot = silenceThreshold
+        }
         let savedTimeout = defaults.double(forKey: SettingsKey.silenceTimeoutSeconds)
         if savedTimeout > 0 {
             silenceTimeoutSeconds = savedTimeout
+        }
+        if defaults.object(forKey: SettingsKey.silenceAutoStopSeconds) != nil {
+            silenceAutoStopSeconds = max(0, defaults.integer(forKey: SettingsKey.silenceAutoStopSeconds))
         }
 
         // Load transcription config
@@ -885,6 +901,7 @@ final class RecordingManager: @unchecked Sendable {
         guard state == .buffering, !isEditingLatestRecording, !isApplyingLatestRecordingEdit,
               !isFinalizingRecording else { return }
         recordingCaptureWarning = nil
+        autoStopNotice = nil
         let commandFrame = captureFrameNow()
         let sources = captureSourceLock.withLock { captureSourceState }
         guard sources.systemCaptureEnabled || (sources.micEnabled && sources.micStatus == .active) else {
@@ -1047,6 +1064,12 @@ final class RecordingManager: @unchecked Sendable {
         }
 
         // Update state and start elapsed timer
+        silenceFailsafeLock.withLock {
+            lastAudibleFrame = commandFrame
+            pausedAtFrame = nil
+            isActivelyRecording = true
+            silenceThresholdSnapshot = silenceThreshold
+        }
         state = .recording
         isSilencePaused = false
         recordingStartTime = Date()
@@ -1054,9 +1077,12 @@ final class RecordingManager: @unchecked Sendable {
         pausedDuration = 0
         pauseStartTime = nil
         elapsedTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self, let start = self.recordingStartTime else { return }
-            guard self.state != .paused else { return }
-            self.recordingElapsed = Date().timeIntervalSince(start) - self.pausedDuration
+            MainActor.assumeIsolated {
+                guard let self, let start = self.recordingStartTime else { return }
+                if self.checkSilenceAutoStopIfNeeded() { return }
+                guard self.state != .paused else { return }
+                self.recordingElapsed = Date().timeIntervalSince(start) - self.pausedDuration
+            }
         }
 
         if autoLiveTranscript && !liveTranscriptEnabled && !skipAutomaticTranscription {
@@ -1069,9 +1095,50 @@ final class RecordingManager: @unchecked Sendable {
         }
     }
 
-    func stopRecording(promptHostID: UUID? = nil) {
+    @MainActor
+    @discardableResult
+    func checkSilenceAutoStopIfNeeded() -> Bool {
+        guard silenceAutoStopSeconds > 0,
+              (state == .recording || state == .paused),
+              !isFinalizingRecording else { return false }
+        let timeoutFrames = CaptureFrame(silenceAutoStopSeconds) * CaptureFrame(AudioConstants.sampleRateInt)
+        let now = captureFrameNow()
+        let (lastAudible, pausedAt) = silenceFailsafeLock.withLock {
+            (lastAudibleFrame, pausedAtFrame)
+        }
+        if state == .recording, let ref = lastAudible, now - ref >= timeoutFrames {
+            logger.error("Auto-stopping recording after \(self.silenceAutoStopSeconds)s of silence")
+            autoStopNotice = "Recording auto-stopped after \(Self.formatAutoStopDuration(silenceAutoStopSeconds)) of silence."
+            stopRecording(suppressTranscriptionPrompt: true)
+            return true
+        }
+        if state == .paused, let ref = pausedAt, now - ref >= timeoutFrames {
+            logger.error("Auto-stopping recording after \(self.silenceAutoStopSeconds)s paused")
+            autoStopNotice = "Recording auto-stopped after \(Self.formatAutoStopDuration(silenceAutoStopSeconds)) paused."
+            stopRecording(suppressTranscriptionPrompt: true)
+            return true
+        }
+        return false
+    }
+
+    static func formatAutoStopDuration(_ seconds: Int) -> String {
+        if seconds >= 3600 && seconds % 3600 == 0 {
+            return "\(seconds / 3600) hr"
+        }
+        if seconds >= 60 && seconds % 60 == 0 {
+            return "\(seconds / 60) min"
+        }
+        return "\(seconds)s"
+    }
+
+    func stopRecording(promptHostID: UUID? = nil, suppressTranscriptionPrompt: Bool = false) {
         guard (state == .recording || state == .paused), !isFinalizingRecording else { return }
         logger.error("Recording stopping")
+        silenceFailsafeLock.withLock {
+            lastAudibleFrame = nil
+            pausedAtFrame = nil
+            isActivelyRecording = false
+        }
         let coverageDeadline = DispatchTime.now() + stopCoverageTimeout
         let stopFrame = selectionTimelineLock.withLock {
             let frame = captureFrameNow()
@@ -1091,7 +1158,8 @@ final class RecordingManager: @unchecked Sendable {
         let skipAutomaticTranscription = skipAutomaticTranscriptionForRecording
         skipAutomaticTranscriptionForRecording = false
         let transcriptionMode = postRecordingTranscriptionMode
-        let shouldPrompt = transcriptionService.modelsReady
+        let shouldPrompt = !suppressTranscriptionPrompt
+            && transcriptionService.modelsReady
             && !skipAutomaticTranscription
             && transcriptionMode == .prompt
         postRecordingTranscriptionPromptRequested = shouldPrompt
@@ -1321,12 +1389,17 @@ final class RecordingManager: @unchecked Sendable {
     func pauseRecording() {
         guard state == .recording else { return }
         logger.error("Recording paused")
-        pausedSelectionRange = selectionTimelineLock.withLock {
+        let pauseFrame: CaptureFrame
+        (pausedSelectionRange, pauseFrame) = selectionTimelineLock.withLock {
             let frame = captureFrameNow()
             if nativeMicDebugEnabled { micCapture.stopNativeDebugRecording() }
             selectionTimeline.pause(at: frame)
             selectionRevision &+= 1
-            return selectionTimeline.pauseEdit.map { CaptureFrameRange(displayedPauseOut($0), $0.in) }
+            return (selectionTimeline.pauseEdit.map { CaptureFrameRange(displayedPauseOut($0), $0.in) }, frame)
+        }
+        silenceFailsafeLock.withLock {
+            pausedAtFrame = pauseFrame
+            isActivelyRecording = false
         }
         waveformTracker.setBarState(.paused)
         pauseStartTime = Date()
@@ -1358,9 +1431,15 @@ final class RecordingManager: @unchecked Sendable {
     func resumeRecording() {
         guard state == .paused else { return }
         logger.error("Recording resumed")
+        let resumeFrame = captureFrameNow()
         selectionTimelineLock.withLock {
-            selectionTimeline.resume(at: captureFrameNow())
+            selectionTimeline.resume(at: resumeFrame)
             selectionRevision &+= 1
+        }
+        silenceFailsafeLock.withLock {
+            lastAudibleFrame = resumeFrame
+            pausedAtFrame = nil
+            isActivelyRecording = true
         }
 
         // Accumulate paused duration
@@ -1748,12 +1827,21 @@ final class RecordingManager: @unchecked Sendable {
 
     func updateSilenceThreshold(_ value: Float) {
         silenceThreshold = value
-        UserDefaults.standard.set(value, forKey: SettingsKey.silenceThreshold)
+        silenceFailsafeLock.withLock {
+            silenceThresholdSnapshot = value
+        }
+        defaults.set(value, forKey: SettingsKey.silenceThreshold)
     }
 
     func updateSilenceTimeout(_ value: Double) {
         silenceTimeoutSeconds = value
-        UserDefaults.standard.set(value, forKey: SettingsKey.silenceTimeoutSeconds)
+        defaults.set(value, forKey: SettingsKey.silenceTimeoutSeconds)
+    }
+
+    func updateSilenceAutoStopSeconds(_ seconds: Int) {
+        let clamped = max(0, seconds)
+        silenceAutoStopSeconds = clamped
+        defaults.set(clamped, forKey: SettingsKey.silenceAutoStopSeconds)
     }
 
     func transcriptionConfigBinding<T>(_ keyPath: WritableKeyPath<TranscriptionConfig, T>) -> Binding<T> {
@@ -2705,6 +2793,22 @@ final class RecordingManager: @unchecked Sendable {
             switch source {
             case .system: systemPeakAccum = max(systemPeakAccum, peak)
             case .mic: micPeakAccum = max(micPeakAccum, peak)
+            }
+        }
+
+        if peak > 0 {
+            let sourceEnabled = captureSourceLock.withLock {
+                switch source {
+                case .system: captureSourceState.systemCaptureEnabled
+                case .mic: captureSourceState.micEnabled && captureSourceState.micStatus == .active
+                }
+            }
+            if sourceEnabled, let maxEnd = chunks.map(\.endFrame).max() {
+                silenceFailsafeLock.withLock {
+                    if isActivelyRecording && peak >= silenceThresholdSnapshot {
+                        lastAudibleFrame = max(lastAudibleFrame ?? maxEnd, maxEnd)
+                    }
+                }
             }
         }
 

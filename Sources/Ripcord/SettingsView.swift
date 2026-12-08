@@ -107,6 +107,29 @@ struct SettingsView: View {
                         set: { manager.updateSilenceAutoPause(enabled: $0) }
                     ))
 
+                    Picker("Pause after", selection: Binding(
+                        get: { manager.silenceTimeoutSeconds },
+                        set: { manager.updateSilenceTimeout($0) }
+                    )) {
+                        Text("1s").tag(1.0)
+                        Text("3s").tag(3.0)
+                        Text("5s").tag(5.0)
+                        Text("10s").tag(10.0)
+                    }
+                    .disabled(!manager.silenceAutoPauseEnabled)
+
+                    Picker("Auto-stop after", selection: Binding(
+                        get: { manager.silenceAutoStopSeconds },
+                        set: { manager.updateSilenceAutoStopSeconds($0) }
+                    )) {
+                        Text("Off").tag(0)
+                        Text("5 min").tag(300)
+                        Text("15 min").tag(900)
+                        Text("30 min").tag(1800)
+                        Text("1 hr").tag(3600)
+                        Text("2 hr").tag(7200)
+                    }
+
                     HStack {
                         Text("Threshold")
                         Slider(
@@ -121,18 +144,7 @@ struct SettingsView: View {
                             .monospacedDigit()
                             .frame(width: 40)
                     }
-                    .disabled(!manager.silenceAutoPauseEnabled)
-
-                    Picker("Timeout", selection: Binding(
-                        get: { manager.silenceTimeoutSeconds },
-                        set: { manager.updateSilenceTimeout($0) }
-                    )) {
-                        Text("1s").tag(1.0)
-                        Text("3s").tag(3.0)
-                        Text("5s").tag(5.0)
-                        Text("10s").tag(10.0)
-                    }
-                    .disabled(!manager.silenceAutoPauseEnabled)
+                    .disabled(!manager.silenceAutoPauseEnabled && manager.silenceAutoStopSeconds == 0)
                 }
 
                 Section("Appearance") {

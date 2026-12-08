@@ -223,6 +223,25 @@ struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if let notice = manager.autoStopNotice {
+                HStack(alignment: .top, spacing: 6) {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        manager.autoStopNotice = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss auto-stop notice")
+                }
+            }
+
             // Recent recordings
             if !manager.recentRecordings.isEmpty {
                 Divider()
