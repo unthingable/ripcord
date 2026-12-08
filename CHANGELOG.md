@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.17.0] - 2026-12-08
+
+### Added
+  * Lightweight in-app auto-updater: subtle menu bar badge dot, update-only pill in the main panel, instant update popover with Release Notes and one-click Update & Restart, per-version dismissal, and safe atomic swap with rollback.
+
+### Fixed
+  * Bound waiting for a stalled required input so healthy audio keeps saving instead of hitting the retention limit.
+  * Keep live silence threshold changes synchronized between auto-pause and auto-stop.
+  * Drain pending audio handoff chunks and revalidate before firing silence auto-stop.
+  * Report conservative capture-loss overflow bounds separately from exact missing-audio durations.
+
 ## [0.16.0] - 2026-12-08
 
 ### Added
