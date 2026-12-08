@@ -3,6 +3,16 @@ import XCTest
 @testable import Ripcord
 
 final class CircularAudioBufferRetentionTests: XCTestCase {
+    func testBestEffortSnapshotFillsAndIdentifiesMissingFrames() throws {
+        let buffer = CircularAudioBuffer(durationSeconds: 1, sampleRate: 8)
+        XCTAssertTrue(buffer.beginRecordingRetention(from: 100, extraFrames: 8))
+        write(0..<2, to: buffer, at: 100)
+        write(4..<6, to: buffer, at: 104)
+        let snapshot = try buffer.recordingSnapshot(range: CaptureFrameRange(100, 107), fillMissing: true).get()
+        XCTAssertEqual(snapshot.samples, pcm(0..<2) + [0, 0, 0, 0] + pcm(4..<6) + [0, 0])
+        XCTAssertEqual(snapshot.missing, [CaptureFrameRange(102, 104), CaptureFrameRange(106, 107)])
+    }
+
     func testStopBoundaryExcludesLaterFramesFromRetentionBudget() throws {
         let buffer = CircularAudioBuffer(durationSeconds: 1, sampleRate: 4)
         write(0..<4, to: buffer, at: 100)

@@ -19,14 +19,14 @@ final class AudioChunkHandoffLossTests: XCTestCase {
 
     func testEvictedSynthesizedHostTimeProducesUnknownLossRange() {
         let handoff = AudioChunkHandoff(capacityFrames: 1)
-        var timing = Self.timing(at: 100)
+        Self.write(handoff, at: 100)
+        var timing = Self.timing(at: 101)
         timing.hostTimeIsReliable = false
         [Float(1), 1].withUnsafeBufferPointer { handoff.write($0, timing: timing) }
-        Self.write(handoff, at: 101)
         let result = handoff.drain()
         XCTAssertEqual(result.droppedSamples, 2)
         XCTAssertNil(result.losses.first?.sourceRange)
-        XCTAssertEqual(result.chunks.map(\.startFrame), [101])
+        XCTAssertEqual(result.chunks.map(\.startFrame), [100])
     }
     func testOversizedPrefixEndsWhereTheRetainedSuffixStarts() throws {
         let handoff = AudioChunkHandoff(capacityFrames: 3)
@@ -60,12 +60,12 @@ final class AudioChunkHandoffLossTests: XCTestCase {
 
         let drained = handoff.drain()
         XCTAssertEqual(drained.droppedSamples, 12)
-        XCTAssertEqual(drained.losses.map(\.reason), [.oversizedPrefix, .sampleEviction])
+        XCTAssertEqual(drained.losses.map(\.reason), [.oversizedPrefix, .sampleEviction, .sampleEviction])
         XCTAssertEqual(drained.losses.map(\.sourceRange), [
-            CaptureFrameRange(100, 102), CaptureFrameRange(102, 106)
+            CaptureFrameRange(100, 102), CaptureFrameRange(106, 109), CaptureFrameRange(109, 110)
         ])
-        XCTAssertEqual(drained.chunks.map(\.startFrame), [106, 109])
-        XCTAssertEqual(drained.chunks.flatMap(\.samples), [2, 2, 2, 2, 2, 2, 3, 3])
+        XCTAssertEqual(drained.chunks.map(\.startFrame), [102])
+        XCTAssertEqual(drained.chunks.flatMap(\.samples), [1, 1, 1, 1, 1, 1, 1, 1])
         XCTAssertEqual(handoff.drain().droppedSamples, 0)
     }
 
@@ -78,8 +78,8 @@ final class AudioChunkHandoffLossTests: XCTestCase {
         let drained = handoff.drain()
         XCTAssertEqual(drained.droppedSamples, 2)
         XCTAssertEqual(drained.losses.map(\.reason), [.descriptorEviction])
-        XCTAssertEqual(drained.losses.map(\.sourceRange), [CaptureFrameRange(110, 111)])
-        XCTAssertEqual(drained.chunks.map(\.startFrame), [250, 300])
+        XCTAssertEqual(drained.losses.map(\.sourceRange), [CaptureFrameRange(300, 301)])
+        XCTAssertEqual(drained.chunks.map(\.startFrame), [110, 250])
     }
 
     func testMetadataSaturationEnclosesOutOfOrderLossAndResetsAfterDrain() {
@@ -91,10 +91,10 @@ final class AudioChunkHandoffLossTests: XCTestCase {
 
         let drained = handoff.drain()
         XCTAssertEqual(drained.droppedSamples, 6)
-        XCTAssertEqual(drained.losses.map(\.sourceRange), [CaptureFrameRange(30, 31), CaptureFrameRange(20, 81)])
-        XCTAssertEqual(drained.losses.map(\.isUncertain), [false, true])
-        XCTAssertEqual(drained.losses.map(\.droppedSamples), [2, 4])
-        XCTAssertEqual(drained.chunks.map(\.startFrame), [120])
+        XCTAssertEqual(drained.losses.map(\.sourceRange), [CaptureFrameRange(80, 81), CaptureFrameRange(16, 32), CaptureFrameRange(64, 128)])
+        XCTAssertEqual(drained.losses.map(\.isUncertain), [false, true, true])
+        XCTAssertEqual(drained.losses.map(\.droppedSamples), [2, 2, 2])
+        XCTAssertEqual(drained.chunks.map(\.startFrame), [30])
         XCTAssertTrue(handoff.drain().losses.isEmpty)
 
         Self.write(handoff, at: 121, frames: 2)
@@ -114,13 +114,13 @@ final class AudioChunkHandoffLossTests: XCTestCase {
         [Float(1), 2].withUnsafeBufferPointer { handoff.write($0, timing: invalid) }
 
         let drained = handoff.drain()
-        XCTAssertEqual(drained.droppedSamples, 8)
+        XCTAssertEqual(drained.droppedSamples, 10)
         XCTAssertEqual(drained.losses.map(\.sourceRange), [
-            CaptureFrameRange(99, 100), CaptureFrameRange(100, 102), nil
+            CaptureFrameRange(100, 102), CaptureFrameRange(64, 128), nil
         ])
         XCTAssertEqual(drained.losses.last?.reason, .metadataOverflow)
         XCTAssertEqual(drained.losses.last?.isUncertain, true)
-        XCTAssertEqual(drained.chunks.map(\.startFrame), [102])
+        XCTAssertEqual(drained.chunks.map(\.startFrame), [99])
 
         [Float(1)].withUnsafeBufferPointer { handoff.write($0, timing: Self.timing(at: 104)) }
         let incomplete = handoff.drain()
@@ -225,6 +225,35 @@ final class AudioChunkHandoffLossTests: XCTestCase {
         count += last.chunks.reduce(last.droppedSamples) { $0 + $1.samples.count }
         XCTAssertEqual(count, 4_000)
         XCTAssertTrue(handoff.drain().losses.isEmpty)
+    }
+
+    func testConcurrentProducerAndConsumerPreserveEveryChunk() {
+        let count = 10_000
+        let handoff = AudioChunkHandoff(capacityFrames: count * 2, descriptorCapacity: count)
+        let done = DispatchGroup()
+        DispatchQueue.global().async(group: done) {
+            for index in 0..<count {
+                Self.write(handoff, at: 40_000 + Int64(index * 2), frames: 2, value: Float(index))
+            }
+        }
+        var chunks: [AudioSampleChunk] = []
+        var dropped = 0
+        repeat {
+            let result = handoff.drain()
+            chunks.append(contentsOf: result.chunks)
+            dropped += result.droppedSamples
+            XCTAssertFalse(result.losses.contains { $0.reason == .contention })
+        } while done.wait(timeout: .now()) == .timedOut
+        let last = handoff.drain()
+        chunks.append(contentsOf: last.chunks)
+        dropped += last.droppedSamples
+        XCTAssertEqual(dropped, 0)
+        XCTAssertTrue(last.losses.isEmpty)
+        XCTAssertEqual(chunks.count, count)
+        for (index, chunk) in chunks.enumerated() {
+            XCTAssertEqual(chunk.startFrame, 40_000 + Int64(index * 2))
+            XCTAssertEqual(chunk.samples, [Float](repeating: Float(index), count: 4))
+        }
     }
 
     private static func write(_ handoff: AudioChunkHandoff, at frame: Int64,

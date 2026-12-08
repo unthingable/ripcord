@@ -192,46 +192,55 @@ final class AudioChunkHandoff: @unchecked Sendable {
         let sourceFrame: CaptureFrame
     }
 
-    private let lock = CallbackGate()
+    private let producerGate = CallbackGate()
     private let drainLock = OSAllocatedUnfairLock()
     private let channelsPerFrame: Int
     private let maxHostTime: UInt64
     private let maxHostNanos: UInt64
-    // The reader swaps two preallocated buffers under the gate, then copies
-    // and allocates outside it. The audio callback never touches the buffer
-    // being drained and never allocates to perform the swap.
-    private final class Storage {
-        var samples: [Float]
-        var descriptors: [Descriptor?]
-        var sampleWriteIndex = 0
-        var storedSamples = 0
-        var chunkReadIndex = 0
-        var chunkWriteIndex = 0
-        var storedChunks = 0
-        var localLosses: LossJournal
-
-        init(sampleCapacity: Int, descriptorCapacity: Int, lossCapacity: Int) {
-            samples = [Float](repeating: 0, count: sampleCapacity)
-            descriptors = [Descriptor?](repeating: nil, count: descriptorCapacity)
-            localLosses = LossJournal(capacity: lossCapacity)
-        }
-    }
-    private var active: Storage
-    private var spare: Storage
-    // The drain holds at most one contention journal lock at a time.
+    private let sampleCapacity: Int
+    private let descriptorCapacity: Int
+    private let lossCapacity: Int
+    private let samples: UnsafeMutablePointer<Float>
+    private let descriptors: UnsafeMutablePointer<Descriptor?>
+    private let lossEntries: UnsafeMutablePointer<Loss?>
+    // All accesses to these aligned counters are atomic. The producer gate
+    // serializes callbacks; only drainLock serializes consumers.
+    private let positions: UnsafeMutablePointer<Int64>
+    private var sampleWrite: UnsafeMutablePointer<Int64> { positions }
+    private var sampleRead: UnsafeMutablePointer<Int64> { positions + 1 }
+    private var descWrite: UnsafeMutablePointer<Int64> { positions + 2 }
+    private var descRead: UnsafeMutablePointer<Int64> { positions + 3 }
+    private var lossWrite: UnsafeMutablePointer<Int64> { positions + 4 }
+    private var lossRead: UnsafeMutablePointer<Int64> { positions + 5 }
     private let contentionLock = CallbackGate()
     private var contentionLosses: LossJournal
     private let spareContentionLock = CallbackGate()
     private var spareContentionLosses: LossJournal
     private let contentionOverflow = ContentionOverflow()
 
+    private func load(_ position: UnsafeMutablePointer<Int64>) -> Int64 {
+        OSAtomicAdd64Barrier(0, position)
+    }
+
+    private func advance(_ position: UnsafeMutablePointer<Int64>, by count: Int) {
+        OSAtomicAdd64Barrier(Int64(count), position)
+    }
+
     init(capacityFrames: Int, channelsPerFrame: Int = CircularAudioBuffer.channelsPerFrame,
          descriptorCapacity: Int = 1024, lossCapacity: Int = 1024) {
         precondition(channelsPerFrame > 0 && descriptorCapacity > 0 && lossCapacity > 0)
         self.channelsPerFrame = channelsPerFrame
-        let capacity = max(1, capacityFrames) * channelsPerFrame
-        active = Storage(sampleCapacity: capacity, descriptorCapacity: descriptorCapacity, lossCapacity: lossCapacity)
-        spare = Storage(sampleCapacity: capacity, descriptorCapacity: descriptorCapacity, lossCapacity: lossCapacity)
+        sampleCapacity = max(1, capacityFrames) * channelsPerFrame
+        self.descriptorCapacity = descriptorCapacity
+        self.lossCapacity = lossCapacity
+        samples = .allocate(capacity: sampleCapacity)
+        samples.initialize(repeating: 0, count: sampleCapacity)
+        descriptors = .allocate(capacity: descriptorCapacity)
+        descriptors.initialize(repeating: nil, count: descriptorCapacity)
+        lossEntries = .allocate(capacity: lossCapacity)
+        lossEntries.initialize(repeating: nil, count: lossCapacity)
+        positions = .allocate(capacity: 6)
+        positions.initialize(repeating: 0, count: 6)
         contentionLosses = LossJournal(capacity: lossCapacity)
         spareContentionLosses = LossJournal(capacity: lossCapacity)
 
@@ -245,9 +254,28 @@ final class AudioChunkHandoff: @unchecked Sendable {
         }
     }
 
+    deinit {
+        samples.deinitialize(count: sampleCapacity); samples.deallocate()
+        descriptors.deinitialize(count: descriptorCapacity); descriptors.deallocate()
+        lossEntries.deinitialize(count: lossCapacity); lossEntries.deallocate()
+        positions.deinitialize(count: 6); positions.deallocate()
+    }
+
+    // Only the producer writes this queue. Saturation retains conservative
+    // bounds and counts through the atomic fallback.
+    private func recordLoss(_ loss: Loss) {
+        let write = load(lossWrite)
+        if write - load(lossRead) < Int64(lossCapacity) {
+            lossEntries[Int(write % Int64(lossCapacity))] = loss
+            advance(lossWrite, by: 1)
+        } else {
+            contentionOverflow.record(loss)
+        }
+    }
+
     func write(_ input: UnsafeBufferPointer<Float>, timing: AudioSampleTiming) {
         guard input.count > 0, let base = input.baseAddress else { return }
-        guard lock.tryAcquire() else {
+        guard producerGate.tryAcquire() else {
             let loss = Loss(sourceRange: timing.hostTimeIsReliable ? sourceRange(for: timing, sampleCount: input.count) : nil,
                             droppedSamples: input.count, reason: .contention)
             if contentionLock.withTryLock({ contentionLosses.record(loss) }) { return }
@@ -255,123 +283,95 @@ final class AudioChunkHandoff: @unchecked Sendable {
             contentionOverflow.record(loss)
             return
         }
-        defer { lock.release() }
-        let storage = active
-
+        defer { producerGate.release() }
         guard let inputRange = sourceRange(for: timing, sampleCount: input.count) else {
-            storage.localLosses.record(Loss(sourceRange: nil, droppedSamples: input.count, reason: .invalidTiming))
+            recordLoss(Loss(sourceRange: nil, droppedSamples: input.count, reason: .invalidTiming))
             return
         }
-
-        let capacity = storage.samples.count
-        let keptCount = min(input.count, capacity)
+        let keptCount = min(input.count, sampleCapacity)
         let sourceOffset = input.count - keptCount
         let keptFrame = inputRange.start + Int64(sourceOffset / channelsPerFrame)
         let keptTiming: AudioSampleTiming
         if sourceOffset > 0 {
             guard let shifted = shiftedTiming(timing, to: keptFrame, sampleOffset: sourceOffset) else {
-                storage.localLosses.record(Loss(sourceRange: timing.hostTimeIsReliable ? inputRange : nil, droppedSamples: input.count,
-                                        reason: .invalidTiming))
+                recordLoss(Loss(sourceRange: timing.hostTimeIsReliable ? inputRange : nil,
+                                droppedSamples: input.count, reason: .invalidTiming))
                 return
             }
             keptTiming = shifted
-            storage.localLosses.record(Loss(sourceRange: timing.hostTimeIsReliable ? CaptureFrameRange(inputRange.start, keptFrame) : nil,
-                                    droppedSamples: sourceOffset, reason: .oversizedPrefix))
+            recordLoss(Loss(sourceRange: timing.hostTimeIsReliable ? CaptureFrameRange(inputRange.start, keptFrame) : nil,
+                            droppedSamples: sourceOffset, reason: .oversizedPrefix))
         } else {
             keptTiming = timing
         }
-
-        // At most descriptorCapacity evictions. Each iteration removes a descriptor.
-        while storage.storedChunks > 0 {
-            if storage.storedSamples > capacity - keptCount {
-                evictOldestChunk(from: storage, reason: .sampleEviction)
-            } else if storage.storedChunks == storage.descriptors.count {
-                evictOldestChunk(from: storage, reason: .descriptorEviction)
-            } else {
-                break
-            }
+        let sw = load(sampleWrite)
+        let dw = load(descWrite)
+        let reason: Loss.Reason?
+        if sw - load(sampleRead) > Int64(sampleCapacity - keptCount) {
+            reason = .sampleEviction
+        } else if dw - load(descRead) >= Int64(descriptorCapacity) {
+            reason = .descriptorEviction
+        } else {
+            reason = nil
         }
-
-        let firstCopy = min(keptCount, capacity - storage.sampleWriteIndex)
-        storage.samples.withUnsafeMutableBufferPointer { destination in
-            destination.baseAddress!.advanced(by: storage.sampleWriteIndex)
-                .update(from: base.advanced(by: sourceOffset), count: firstCopy)
-            if keptCount > firstCopy {
-                destination.baseAddress!.update(
-                    from: base.advanced(by: sourceOffset + firstCopy), count: keptCount - firstCopy)
-            }
+        if let reason {
+            recordLoss(Loss(sourceRange: timing.hostTimeIsReliable ? CaptureFrameRange(keptFrame, inputRange.end) : nil,
+                            droppedSamples: keptCount, reason: reason))
+            return
         }
-
-        storage.descriptors[storage.chunkWriteIndex] = Descriptor(sampleIndex: storage.sampleWriteIndex, sampleCount: keptCount,
-                                                  timing: keptTiming, sourceFrame: keptFrame)
-        storage.chunkWriteIndex = (storage.chunkWriteIndex + 1) % storage.descriptors.count
-        storage.storedChunks += 1
-        storage.storedSamples += keptCount
-        let endIndex = storage.sampleWriteIndex + firstCopy
-        storage.sampleWriteIndex = endIndex == capacity ? keptCount - firstCopy : endIndex
+        let index = Int(sw % Int64(sampleCapacity))
+        let first = min(keptCount, sampleCapacity - index)
+        samples.advanced(by: index).update(from: base.advanced(by: sourceOffset), count: first)
+        if keptCount > first {
+            samples.update(from: base.advanced(by: sourceOffset + first), count: keptCount - first)
+        }
+        descriptors[Int(dw % Int64(descriptorCapacity))] = Descriptor(
+            sampleIndex: index, sampleCount: keptCount, timing: keptTiming, sourceFrame: keptFrame)
+        advance(sampleWrite, by: keptCount)
+        advance(descWrite, by: 1) // Publishes samples and descriptor together.
     }
 
-    /// Complete writes are visible to the next drain, including contention losses.
-    /// A write racing this drain can publish loss for the following one.
+    /// A snapshot bounds this drain; racing writes appear in this or the next drain.
     func drain(afterSwap: () -> Void = {}) -> Drain {
         drainLock.lock()
         defer { drainLock.unlock() }
-
-        var losses: [Loss] = []
-        let detached = lock.withLock {
-            let previous = active
-            active = spare
-            spare = previous
-            return previous
-        }
+        let end = load(descWrite)
+        let lossEnd = load(lossWrite)
         afterSwap()
-        detached.localLosses.drain(into: &losses)
-        let output = drainChunks(from: detached)
+        var output: [AudioSampleChunk] = []
+        var read = load(descRead)
+        output.reserveCapacity(Int(end - read))
+        while read < end {
+            let index = Int(read % Int64(descriptorCapacity))
+            let chunk = descriptors[index]!
+            var copied = [Float](repeating: 0, count: chunk.sampleCount)
+            let first = min(chunk.sampleCount, sampleCapacity - chunk.sampleIndex)
+            copied.withUnsafeMutableBufferPointer { destination in
+                destination.baseAddress!.update(from: samples.advanced(by: chunk.sampleIndex), count: first)
+                if chunk.sampleCount > first {
+                    destination.baseAddress!.advanced(by: first).update(from: samples, count: chunk.sampleCount - first)
+                }
+            }
+            output.append(AudioSampleChunk(samples: copied, timing: chunk.timing))
+            descriptors[index] = nil
+            advance(sampleRead, by: chunk.sampleCount)
+            advance(descRead, by: 1)
+            read += 1
+        }
+        var losses: [Loss] = []
+        var lr = load(lossRead)
+        while lr < lossEnd {
+            let index = Int(lr % Int64(lossCapacity))
+            losses.append(lossEntries[index]!)
+            lossEntries[index] = nil
+            advance(lossRead, by: 1)
+            lr += 1
+        }
         contentionLock.withLock { contentionLosses.drain(into: &losses) }
         spareContentionLock.withLock { spareContentionLosses.drain(into: &losses) }
         contentionOverflow.drain(into: &losses)
         let dropped = losses.reduce(0) { LossJournal.addCounts($0, $1.droppedSamples) }
         return Drain(chunks: output, droppedSamples: dropped, losses: losses)
-    }
-
-    private func drainChunks(from storage: Storage) -> [AudioSampleChunk] {
-        var output: [AudioSampleChunk] = []
-        output.reserveCapacity(storage.storedChunks)
-        let capacity = storage.samples.count
-        for _ in 0..<storage.storedChunks {
-            let index = storage.chunkReadIndex
-            let chunk = storage.descriptors[index]!
-            var copied = [Float](repeating: 0, count: chunk.sampleCount)
-            let firstCopy = min(chunk.sampleCount, capacity - chunk.sampleIndex)
-            copied.withUnsafeMutableBufferPointer { destination in
-                storage.samples.withUnsafeBufferPointer { source in
-                    destination.baseAddress!.update(
-                        from: source.baseAddress!.advanced(by: chunk.sampleIndex), count: firstCopy)
-                    if chunk.sampleCount > firstCopy {
-                        destination.baseAddress!.advanced(by: firstCopy)
-                            .update(from: source.baseAddress!, count: chunk.sampleCount - firstCopy)
-                    }
-                }
-            }
-            output.append(AudioSampleChunk(samples: copied, timing: chunk.timing))
-            storage.descriptors[index] = nil
-            storage.chunkReadIndex = (storage.chunkReadIndex + 1) % storage.descriptors.count
-        }
-        storage.storedChunks = 0
-        storage.storedSamples = 0
-
-        return output
-    }
-
-    private func evictOldestChunk(from storage: Storage, reason: Loss.Reason) {
-        let chunk = storage.descriptors[storage.chunkReadIndex]!
-        let endFrame = chunk.sourceFrame + Int64(chunk.sampleCount / channelsPerFrame)
-        storage.localLosses.record(Loss(sourceRange: chunk.timing.hostTimeIsReliable ? CaptureFrameRange(chunk.sourceFrame, endFrame) : nil,
-                                droppedSamples: chunk.sampleCount, reason: reason))
-        storage.storedSamples -= chunk.sampleCount
-        storage.descriptors[storage.chunkReadIndex] = nil
-        storage.chunkReadIndex = (storage.chunkReadIndex + 1) % storage.descriptors.count
-        storage.storedChunks -= 1
     }
 
     private func sourceRange(for timing: AudioSampleTiming, sampleCount: Int) -> CaptureFrameRange? {
@@ -409,7 +409,7 @@ final class AudioChunkHandoff: @unchecked Sendable {
 
 #if DEBUG
     func withWriteContentionForTesting(blockContentionJournals: Bool = false, _ body: () -> Void) {
-        lock.withLock {
+        producerGate.withLock {
             if blockContentionJournals {
                 contentionLock.withLock {
                     spareContentionLock.withLock { body() }

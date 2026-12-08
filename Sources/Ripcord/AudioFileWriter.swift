@@ -54,6 +54,9 @@ final class AudioFileWriter: @unchecked Sendable {
     private(set) var totalFramesWritten: Int64 = 0
     private(set) var isOpen = false
     private var normalizedWriteBuffer: [Float] = []
+#if DEBUG
+    var appendErrorForTesting: Error?
+#endif
 
     init(url: URL, format: AudioOutputFormat, quality: AudioQuality, channelCount: UInt32 = 2) {
         self.url = url
@@ -157,6 +160,9 @@ final class AudioFileWriter: @unchecked Sendable {
     private static let maxFramesPerWrite: Int = AudioConstants.sampleRateInt
 
     func append(samples: [Float]) throws {
+#if DEBUG
+        if let appendErrorForTesting { throw appendErrorForTesting }
+#endif
         guard let extFile = extAudioFile else {
             throw WriterError.notOpen
         }

@@ -64,7 +64,7 @@ struct AudioSampleTiming: Sendable {
         guard hostTimeIsReliable, nativeContiguous, let expectedHostTime else { return self }
         let expected = AudioSampleTiming(hostTime: expectedHostTime, sampleTime: sampleTime,
                                          sampleRate: sampleRate, channelsPerFrame: channelsPerFrame,
-                                         hostTimeIsReliable: hostTimeIsReliable)
+                                         hostTimeIsReliable: hostTimeIsReliable, clockScalar: clockScalar)
         let currentFrame = hostFramePosition
         let expectedFrame = expected.hostFramePosition
         guard currentFrame >= expectedFrame - 1 && currentFrame <= expectedFrame + 1 else { return self }
@@ -218,7 +218,8 @@ struct AudioSampleChunk: Sendable {
             sampleTime: timing.sampleTime.map { $0 + Double(frames) },
             sampleRate: timing.sampleRate,
             channelsPerFrame: timing.channelsPerFrame,
-            hostTimeIsReliable: timing.hostTimeIsReliable
+            hostTimeIsReliable: timing.hostTimeIsReliable,
+            clockScalar: timing.clockScalar
         )
         return copy
     }
@@ -236,7 +237,8 @@ struct AudioSampleChunk: Sendable {
             sampleTime: timing.sampleTime.map { $0 + Double(dropFrames) },
             sampleRate: timing.sampleRate,
             channelsPerFrame: timing.channelsPerFrame,
-            hostTimeIsReliable: timing.hostTimeIsReliable
+            hostTimeIsReliable: timing.hostTimeIsReliable,
+            clockScalar: timing.clockScalar
         )
         return copy
     }

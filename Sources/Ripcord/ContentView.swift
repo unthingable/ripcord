@@ -113,6 +113,9 @@ struct ContentView: View {
                 presentPostRecordingTranscription()
             }
             .onChange(of: manager.state) { oldState, state in
+                if case .error = state {
+                    showPostRecordingTranscriptionPopover = false
+                }
                 if (oldState == .recording || oldState == .paused) && state == .buffering {
                     recordingNameHasBeenEdited = false
                     dismissedNameSuggestionQuery = manager.recordingName
@@ -212,6 +215,13 @@ struct ContentView: View {
 
             micRow
             micModeWarning
+
+            if let warning = manager.recordingCaptureWarning {
+                Text(warning)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             // Recent recordings
             if !manager.recentRecordings.isEmpty {
@@ -1006,7 +1016,7 @@ struct ContentView: View {
         } else if case .error(let msg) = manager.state {
             VStack(alignment: .leading, spacing: 4) {
                 Button(action: { Task { await manager.startBuffering() } }) {
-                    Label("Retry", systemImage: "arrow.clockwise")
+                    Label("Resume Buffering", systemImage: "arrow.clockwise")
                         .frame(maxWidth: .infinity)
                 }
                 .controlSize(.large)

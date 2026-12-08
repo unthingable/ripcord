@@ -99,7 +99,7 @@ final class SilenceAutoPauseRecordingTests: XCTestCase {
         }
     }
 
-    func testUnfilledInteriorOnOneEnabledInputFailsEvenWithBothEndpoints() async throws {
+    func testUnfilledInteriorOnOneEnabledInputIsSavedWithWarning() async throws {
         for format in Self.formats {
             let f = try Fixture(format, mic: true, timeout: 0.15)
             defer { f.removeFiles() }
@@ -109,8 +109,65 @@ final class SilenceAutoPauseRecordingTests: XCTestCase {
             f.send(21_001..<36_000, mic: true)
             f.clock.set(36_000)
             f.manager.stopRecording()
-            try await f.assertFailed(containing: "capture deadline")
+            _ = try await f.decoded()
+            XCTAssertNotNil(f.manager.recordingCaptureWarning)
         }
+    }
+
+    func testTwoCaptureGapsReportExactDurationAndStillSave() async throws {
+        let f = try Fixture(.wav, mic: true, timeout: 0.15)
+        defer { f.removeFiles() }
+        f.manager.silenceAutoPauseEnabled = false
+        f.start()
+        f.send(0..<36_000, tone: 800)
+        f.send(0..<9_600, mic: true)
+        f.send(12_000..<21_600, mic: true)
+        f.send(24_000..<36_000, mic: true)
+        f.clock.set(36_000)
+        f.manager.stopRecording()
+        let saved = try await f.decoded()
+        XCTAssertEqual(saved.inputFrames, 40_800, accuracy: 3)
+        let totals = try XCTUnwrap(f.manager.recordingCaptureLossTotalsForTesting())
+        XCTAssertEqual(totals.gaps, 2)
+        XCTAssertEqual(totals.frames, 4_800)
+        XCTAssertEqual(f.manager.recordingCaptureWarning,
+                       "Audio capture lost in 2 gap(s), 0.10 seconds total.")
+    }
+
+    func testFatalAppendErrorStopsRecordingAndSurfacesFailure() async throws {
+        let f = try Fixture(.wav)
+        defer { f.removeFiles() }
+        f.manager.silenceAutoPauseEnabled = false
+        f.start()
+        f.manager.failRecordingAppendForTesting(NSError(
+            domain: "RecordingWriterTest", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Injected writer failure"]
+        ))
+        f.send(0..<96_000, tone: 800)
+        f.clock.set(96_000)
+        f.manager.updateRecordingWriterForTesting()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while f.manager.state == .recording && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNotEqual(f.manager.state, .recording)
+        try await f.assertFailed(containing: "Injected writer failure")
+    }
+
+    func testAgedOutUnreportedGapDoesNotStallStreamingWriter() async throws {
+        let f = try Fixture(.wav)
+        defer { f.removeFiles() }
+        f.manager.silenceAutoPauseEnabled = false
+        f.start()
+        f.send(0..<4_800, tone: 800)
+        f.send(4_801..<240_000, tone: 800)
+        f.clock.set(240_000)
+        f.manager.updateRecordingWriterForTesting()
+        f.manager.stopRecording()
+        let saved = try await f.decoded()
+        XCTAssertEqual(saved.inputFrames, 244_800, accuracy: 1)
+        XCTAssertGreaterThan(saved.tone(800), 0.4)
+        XCTAssertNotNil(f.manager.recordingCaptureWarning)
     }
 
     func testLateBeginningOfTheSecondInputCanCompleteSelectedPreRoll() async throws {
@@ -180,7 +237,7 @@ final class SilenceAutoPauseRecordingTests: XCTestCase {
         }
     }
 
-    func testAmbiguousAudioInsideAnAutomaticCutCannotSucceed() async throws {
+    func testAmbiguousAudioInsideAnAutomaticCutWarns() async throws {
         for format in Self.formats {
             for reliable in [true, false] {
                 let f = try Fixture(format)
@@ -192,7 +249,8 @@ final class SilenceAutoPauseRecordingTests: XCTestCase {
                 f.send(24_000..<27_600, tone: 800, reliable: reliable)
                 f.clock.set(36_000)
                 f.manager.stopRecording()
-                try await f.assertFailed(containing: "lost")
+                _ = try await f.decoded()
+                XCTAssertNotNil(f.manager.recordingCaptureWarning)
             }
         }
     }
@@ -296,7 +354,7 @@ final class SilenceAutoPauseRecordingTests: XCTestCase {
         }
     }
 
-    func testUnlocatedHandoffLossInsideSelectionFailsRecording() async throws {
+    func testUnlocatedHandoffLossInsideSelectionWarns() async throws {
         for format in Self.formats {
             let f = try Fixture(format)
             defer { f.removeFiles() }
@@ -309,7 +367,9 @@ final class SilenceAutoPauseRecordingTests: XCTestCase {
                 samples: [Float](repeating: 0, count: 96_001 * 2), timing: timing))
             f.send(0..<4_800, tone: 800)
             f.manager.stopRecording()
-            try await f.assertFailed(containing: "lost")
+            let saved = try await f.decoded()
+            XCTAssertGreaterThan(saved.tone(800), 0.4)
+            XCTAssertNotNil(f.manager.recordingCaptureWarning)
         }
     }
 
@@ -350,7 +410,8 @@ final class SilenceAutoPauseRecordingTests: XCTestCase {
                 if conflict { f.send(48_000..<50_400, tone: 2_400) }
                 f.manager.stopRecording()
                 if conflict {
-                    try await f.assertFailed(containing: "lost")
+                    _ = try await f.decoded()
+                    XCTAssertNotNil(f.manager.recordingCaptureWarning)
                 } else {
                     let saved = try await f.decoded()
                     XCTAssertGreaterThan(saved.tone(800), 0.4)

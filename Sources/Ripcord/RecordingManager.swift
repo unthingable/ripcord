@@ -149,6 +149,7 @@ final class RecordingManager: @unchecked Sendable {
     }
 
     var state: AppState = .starting
+    var recordingCaptureWarning: String?
     private var initialStartupLaunched = false
     @ObservationIgnored private let bufferDurationLock = NSLock()
     @ObservationIgnored private var storedBufferDurationSeconds: Int = 300
@@ -332,6 +333,9 @@ final class RecordingManager: @unchecked Sendable {
     @ObservationIgnored private var activeOutputURL: URL?
     private var writer: AudioFileWriter?  // Only accessed on writeQueue
     private var writeError: Error?         // Only accessed on writeQueue
+#if DEBUG
+    private var captureLossTotalsForTesting: (gaps: Int, frames: Int)?
+#endif
     private var writeTimer: DispatchSourceTimer?  // Only accessed on writeQueue
 
     private var effectiveMicAdvanceFrames = 0
@@ -880,6 +884,7 @@ final class RecordingManager: @unchecked Sendable {
     func startRecording() {
         guard state == .buffering, !isEditingLatestRecording, !isApplyingLatestRecordingEdit,
               !isFinalizingRecording else { return }
+        recordingCaptureWarning = nil
         let commandFrame = captureFrameNow()
         let sources = captureSourceLock.withLock { captureSourceState }
         guard sources.systemCaptureEnabled || (sources.micEnabled && sources.micStatus == .active) else {
@@ -1142,7 +1147,7 @@ final class RecordingManager: @unchecked Sendable {
             while !self.processRecording(through: stopFrame, at: stopFrame, preview: false) {
                 if DispatchTime.now() >= coverageDeadline || signal.wait(timeout: coverageDeadline) == .timedOut {
                     self.audioProcessingQueue.sync { self.flushAudioHandoffs() }
-                    if !self.processRecording(through: stopFrame, at: stopFrame, preview: false) {
+                    if !self.processRecording(through: stopFrame, at: stopFrame, preview: false, fillMissing: true) {
                         self.writeError = RecordingError.inputNotCaughtUp
                     }
                     break
@@ -1169,18 +1174,32 @@ final class RecordingManager: @unchecked Sendable {
 
             // Seal after the codec has flushed. Check even the ranges that the
             // encoder skipped as silence, in the same drain that releases the holds.
+            var captureWarning: String?
             let captureError: Error? = self.audioProcessingQueue.sync {
                 self.flushAudioHandoffs()
-                let selectedLoss = self.captureLossLock.withLock {
-                    self.writtenSystemRanges.ranges.contains { range in
-                        range.map { self.systemCaptureLosses.intersects($0) } ?? true
-                    } || self.writtenMicRanges.ranges.contains { range in
-                        range.map { self.micCaptureLosses.intersects($0) } ?? true
+                let totals = self.captureLossLock.withLock {
+                    var total = 0
+                    var count = 0
+                    for (written, losses) in [(self.writtenSystemRanges, self.systemCaptureLosses), (self.writtenMicRanges, self.micCaptureLosses)] {
+                        var selected = CaptureLossLedger()
+                        for range in written.ranges.compactMap({ $0 }) {
+                            for overlap in losses.overlaps(in: range) { selected.record(overlap) }
+                        }
+                        for range in selected.ranges.compactMap({ $0 }) {
+                            count += 1
+                            total += range.count
+                        }
                     }
+                    return (count, total)
+                }
+#if DEBUG
+                self.captureLossTotalsForTesting = (totals.0, totals.1)
+#endif
+                if totals.0 > 0 {
+                    captureWarning = String(format: "Audio capture lost in %d gap(s), %.2f seconds total.", totals.0, Double(totals.1) / AudioConstants.sampleRate)
                 }
                 let systemError = self.systemBuffer.endRecordingRetention()
                 let micError = self.micBuffer.endRecordingRetention()
-                if selectedLoss { return RecordingError.captureLoss }
                 return systemError ?? micError
             }
             if let error = self.writeError ?? captureError {
@@ -1227,6 +1246,7 @@ final class RecordingManager: @unchecked Sendable {
                     failureMessage: failureMessage,
                     finalizedSpans: finalizedSpans,
                     finalizedMicAdvanceFrames: finalizedMicAdvanceFrames,
+                    captureWarning: captureWarning,
                     skipAutomaticTranscription: skipAutomaticTranscription,
                     transcriptionMode: transcriptionMode
                 )
@@ -1240,6 +1260,7 @@ final class RecordingManager: @unchecked Sendable {
         failureMessage: String?,
         finalizedSpans: [SourceOutputSpan],
         finalizedMicAdvanceFrames: Int?,
+        captureWarning: String?,
         skipAutomaticTranscription: Bool,
         transcriptionMode: PostRecordingTranscriptionMode
     ) {
@@ -1249,9 +1270,7 @@ final class RecordingManager: @unchecked Sendable {
             let message = failureMessage ?? "Unknown recording error"
             logger.error("Recording failed: \(message)")
             state = .error("Recording failed: \(message)")
-            if postRecordingTranscriptionPromptRequested {
-                postRecordingTranscriptionError = "Couldn’t save the recording."
-            }
+            cancelPendingPostRecordingTranscription()
             return
         }
 
@@ -1276,6 +1295,7 @@ final class RecordingManager: @unchecked Sendable {
             latestFinalizedDescriptor = nil
         }
         state = .buffering
+        recordingCaptureWarning = captureWarning
         postRecordingTranscriptionError = nil
         if transcriptionService.modelsReady && !skipAutomaticTranscription {
             switch transcriptionMode {
@@ -2553,6 +2573,7 @@ final class RecordingManager: @unchecked Sendable {
             captureLossLock.withLock {
                 if sysDrain.losses.isEmpty { systemCaptureLosses.recordUnlocated(through: drainedThrough) }
                 for loss in sysDrain.losses {
+                    logger.error("Capture loss source=system reason=\(String(describing: loss.reason)) range=\(String(describing: loss.sourceRange)) samples=\(loss.droppedSamples)")
                     if let range = loss.sourceRange { systemCaptureLosses.record(range) }
                     else { systemCaptureLosses.recordUnlocated(through: drainedThrough) }
                 }
@@ -2569,6 +2590,7 @@ final class RecordingManager: @unchecked Sendable {
             captureLossLock.withLock {
                 if micDrain.losses.isEmpty { micCaptureLosses.recordUnlocated(through: drainedThrough) }
                 for loss in micDrain.losses {
+                    logger.error("Capture loss source=mic reason=\(String(describing: loss.reason)) range=\(String(describing: loss.sourceRange)) samples=\(loss.droppedSamples)")
                     if let range = loss.sourceRange { micCaptureLosses.record(range) }
                     else { micCaptureLosses.recordUnlocated(through: drainedThrough) }
                 }
@@ -2652,14 +2674,12 @@ final class RecordingManager: @unchecked Sendable {
 
     private func recordUncertainChunkTiming(_ chunks: [AudioSampleChunk], source: CaptureSource) {
         guard chunks.contains(where: { !$0.timing.hostTimeIsReliable }) else { return }
-        // A synthesized timestamp cannot prove whether a sample fell before a
-        // Pause or Stop. Bound the uncertainty by the drain's host time rather
-        // than treating the guessed sample position as exact.
-        let now = captureFrameNow()
+        // The synthesized position is the best available local estimate; it
+        // must not invalidate unrelated audio from the start of the session.
         captureLossLock.withLock {
             for chunk in chunks where !chunk.timing.hostTimeIsReliable {
-                let end = max(now, chunk.endFrame)
-                let range = CaptureFrameRange(0, end)
+                let range = CaptureFrameRange(chunk.startFrame, chunk.endFrame)
+                logger.error("Capture loss source=\(String(describing: source)) reason=uncertainTiming range=\(String(describing: range))")
                 switch source {
                 case .system: systemCaptureLosses.record(range)
                 case .mic: micCaptureLosses.record(range)
@@ -2721,6 +2741,7 @@ final class RecordingManager: @unchecked Sendable {
             let offset = Int(start - incoming.start) * Self.ch
             let count = overlap.count * Self.ch
             if prior.range != overlap || !prior.samples.elementsEqual(chunk.samples[offset..<(offset + count)]) {
+                logger.error("Capture loss source=\(String(describing: source)) reason=overlappingPCM range=\(String(describing: overlap))")
                 captureLossLock.withLock {
                     if source == .system { systemCaptureLosses.record(overlap) }
                     else { micCaptureLosses.record(overlap) }
@@ -2742,7 +2763,7 @@ final class RecordingManager: @unchecked Sendable {
 
     /// Both silence detection and packing see the same aligned source frames.
     /// A snapshot can be clipped at either end or have an interior hole.
-    private func retainedRecordingAudio(in range: CaptureFrameRange) throws -> RetainedRecordingAudio {
+    private func retainedRecordingAudio(in range: CaptureFrameRange, fillMissing: Bool) throws -> RetainedRecordingAudio {
         guard let inputs = requiredRecordingInputs(in: range, micAdvanceFrames: effectiveMicAdvanceFrames) else {
             throw RecordingError.inputNotCaughtUp
         }
@@ -2750,20 +2771,36 @@ final class RecordingManager: @unchecked Sendable {
         var audio = RetainedRecordingAudio(system: zeros, mic: zeros)
         for input in inputs {
             let fromSystem = input.source == .system
-            let lost = captureLossLock.withLock {
-                (fromSystem ? systemCaptureLosses : micCaptureLosses).intersects(input.raw)
-            }
-            guard !lost else { throw RecordingError.captureLoss }
             let buffer = fromSystem ? systemBuffer : micBuffer
-            let snapshot = try buffer.recordingSnapshot(range: input.raw).get()
+            let losses = captureLossLock.withLock { (fromSystem ? systemCaptureLosses : micCaptureLosses).overlaps(in: input.raw) }
+            let visible = buffer.visibleRange
+            // Once the entire block has left the rolling window, late input
+            // cannot fill its holes in that window. Release the writer rather
+            // than letting retained PCM accumulate until the hold overruns.
+            let agedOut = visible.map { input.raw.end <= $0.start } ?? false
+            let canFill = fillMissing || agedOut || (!losses.isEmpty && (visible?.end ?? 0) >= input.raw.end)
+            let snapshot = try buffer.recordingSnapshot(range: input.raw, fillMissing: canFill).get()
             guard snapshot.range == input.raw else { throw RecordingError.inputNotCaughtUp }
+            if !snapshot.missing.isEmpty {
+                captureLossLock.withLock {
+                    for missing in snapshot.missing {
+                        logger.error("Capture loss source=\(String(describing: input.source)) reason=missingPCM range=\(String(describing: missing))")
+                        if fromSystem { systemCaptureLosses.record(missing) } else { micCaptureLosses.record(missing) }
+                    }
+                }
+            }
+            // Loss ranges can be conservative, or a later delivery can have
+            // filled the lost frames. The snapshot already silences only frames
+            // without captured PCM; keep its valid samples while retaining the
+            // loss ledger for the warning.
+            let samples = snapshot.samples
             let start = Int(input.logicalStart - range.start) * Self.ch
-            let destination = start..<(start + snapshot.samples.count)
+            let destination = start..<(start + samples.count)
             if fromSystem {
-                audio.system.replaceSubrange(destination, with: snapshot.samples)
+                audio.system.replaceSubrange(destination, with: samples)
                 audio.systemReads.append(input.raw)
             } else {
-                audio.mic.replaceSubrange(destination, with: snapshot.samples)
+                audio.mic.replaceSubrange(destination, with: samples)
                 audio.micReads.append(input.raw)
             }
         }
@@ -2778,17 +2815,17 @@ final class RecordingManager: @unchecked Sendable {
     }
 
     private func prepareRecordingBlock(_ slice: RecordingSelectionTimeline.Slice?,
-                                       filter: inout RecordingSilenceFilter?, preview: Bool) throws -> RecordingBlock {
+                                       filter: inout RecordingSilenceFilter?, preview: Bool, fillMissing: Bool) throws -> RecordingBlock {
         guard let slice else { return RecordingBlock() }
         let range = slice.range
         if preview && !slice.detectSilence { return RecordingBlock(kept: [range]) }
-        let audio = try retainedRecordingAudio(in: range)
+        let audio = try retainedRecordingAudio(in: range, fillMissing: fillMissing)
         let kept = slice.detectSilence
             ? filter?.keptRanges(in: range, system: audio.system, mic: audio.mic) ?? [range]
             : [range]
         guard !preview else { return RecordingBlock(kept: kept) }
-        // Remember reads even for verified silence. A subsequent conflicting
-        // delivery or a late loss report invalidates that decision too.
+        // Include silence-filter inputs: missing audio can affect the filter's
+        // decision even when it did not appear in the encoded output.
         var block = RecordingBlock(kept: kept, systemReads: audio.systemReads, micReads: audio.micReads)
         guard !kept.isEmpty else { return block }
         let packed = splitEnabled ? Self.interleave(audio.system, audio.mic) : Self.mixStereo(audio.system, audio.mic)
@@ -2808,7 +2845,7 @@ final class RecordingManager: @unchecked Sendable {
     /// untouched. Capture can fill that hole even after Pause, Resume, or Stop.
     /// The preview is disposable. Only the encoder can reserve a source interval.
     @discardableResult
-    private func processRecording(through cutoff: CaptureFrame, at now: CaptureFrame, preview: Bool) -> Bool {
+    private func processRecording(through cutoff: CaptureFrame, at now: CaptureFrame, preview: Bool, fillMissing: Bool = false) -> Bool {
         guard let writer, writeError == nil else { return true }
         while true {
             let plan = selectionTimelineLock.withLock {
@@ -2828,7 +2865,7 @@ final class RecordingManager: @unchecked Sendable {
             var filter = preview ? previewFilter : encodingFilter
             let block: RecordingBlock
             do {
-                block = try prepareRecordingBlock(slice, filter: &filter, preview: preview)
+                block = try prepareRecordingBlock(slice, filter: &filter, preview: preview, fillMissing: fillMissing)
             } catch {
                 if selectionTimelineLock.withLock({ selectionRevision != plan.revision }) { continue }
                 if preview { return false }
@@ -2887,6 +2924,17 @@ final class RecordingManager: @unchecked Sendable {
         }
         guard let sample else { return }
         processRecording(through: min(visible.start, sample.now), at: sample.now, preview: false)
+        if writeError != nil {
+            // Stop on the main thread through the normal finalization path. The
+            // write queue keeps the original error for partial-file handling.
+            writeTimer?.cancel()
+            writeTimer = nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.state == .recording || self.state == .paused else { return }
+                self.stopRecording()
+            }
+            return
+        }
         guard encodingFilter != nil else { return }
         let covered = processRecording(through: sample.now, at: sample.now, preview: true)
         let silent = covered && previewFilter?.isPaused == true
@@ -2942,6 +2990,14 @@ final class RecordingManager: @unchecked Sendable {
 
     func updateRecordingWriterForTesting() {
         writeQueue.sync { updateRecordingWriter() }
+    }
+
+    func failRecordingAppendForTesting(_ error: Error) {
+        writeQueue.sync { writer?.appendErrorForTesting = error }
+    }
+
+    func recordingCaptureLossTotalsForTesting() -> (gaps: Int, frames: Int)? {
+        writeQueue.sync { captureLossTotalsForTesting }
     }
 
     func reloadRecordingsForTesting() async {

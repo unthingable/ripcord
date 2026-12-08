@@ -24,6 +24,7 @@ struct AudioBufferSnapshot: Sendable {
     let range: CaptureFrameRange
     let samples: [Float]
     var coverage: AudioSnapshotCoverage? = nil
+    var missing: [CaptureFrameRange] = []
 }
 
 struct AudioSnapshotCoverage: Sendable {
@@ -224,10 +225,46 @@ final class CircularAudioBuffer: @unchecked Sendable {
     /// atomically with the read so callers can distinguish silence from loss.
     /// Read long stretches of gap silence in batches if the clipped range
     /// exceeds the rolling capacity plus the extra-frame budget.
-    func recordingSnapshot(range requested: CaptureFrameRange) -> Result<AudioBufferSnapshot, RecordingRetentionError> {
+    func recordingSnapshot(range requested: CaptureFrameRange, fillMissing: Bool = false) -> Result<AudioBufferSnapshot, RecordingRetentionError> {
         lock.withLock {
             guard let recordingRetention else { return .failure(.inactive) }
             if let failure = recordingRetention.failure { return .failure(failure) }
+            if fillMissing {
+                guard requested.start >= recordingRetention.start else { return .failure(.unavailableFrame(requested.start)) }
+                let bytesPerFrame = MemoryLayout<Float>.stride * Self.channelsPerFrame
+                let maxFrames = min(capacityFrames + recordingRetention.capacity, Int.max / bytesPerFrame)
+                guard requested.count <= maxFrames else { return .failure(.snapshotTooLarge(maxFrames: maxFrames)) }
+                var samples = [Float](repeating: 0, count: requested.count * Self.channelsPerFrame)
+                var missing: [CaptureFrameRange] = []
+                let visible = visibleRangeLocked
+                var offset = recordingRetention.firstOffset(atOrAfter: requested.start)
+                for frame in requested.start..<requested.end {
+                    let index = Int(frame - requested.start) * Self.channelsPerFrame
+                    var found = false
+                    if let visible, frame >= visible.start, frame < visible.end {
+                        let physical = visibleSampleIndexLocked(at: frame, end: visible.end) / Self.channelsPerFrame
+                        if capturedWords[physical / 64] & (UInt64(1) << (physical % 64)) != 0 {
+                            samples[index] = buffer[physical * Self.channelsPerFrame]
+                            samples[index + 1] = buffer[physical * Self.channelsPerFrame + 1]
+                            found = true
+                        }
+                    } else if offset < recordingRetention.count, recordingRetention[offset].frame == frame {
+                        let retained = recordingRetention[offset]
+                        samples[index] = retained.left
+                        samples[index + 1] = retained.right
+                        offset += 1
+                        found = true
+                    }
+                    if !found {
+                        if let last = missing.indices.last, missing[last].end == frame {
+                            missing[last].end += 1
+                        } else {
+                            missing.append(CaptureFrameRange(frame, frame + 1))
+                        }
+                    }
+                }
+                return .success(AudioBufferSnapshot(range: requested, samples: samples, missing: missing))
+            }
             guard let firstCapturedFrame, let visible = visibleRangeLocked else {
                 let start = max(recordingRetention.start, requested.start)
                 return .success(AudioBufferSnapshot(range: CaptureFrameRange(start, start), samples: []))

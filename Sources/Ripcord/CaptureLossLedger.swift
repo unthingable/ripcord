@@ -56,6 +56,16 @@ struct CaptureLossLedger: Sendable {
         }
     }
 
+    func overlaps(in range: CaptureFrameRange) -> [CaptureFrameRange] {
+        guard !range.isEmpty else { return [] }
+        return ranges.compactMap { loss in
+            guard let loss else { return range }
+            let start = max(loss.start, range.start)
+            let end = min(loss.end, range.end)
+            return start < end ? CaptureFrameRange(start, end) : nil
+        }
+    }
+
     func earliestOverlap(in range: CaptureFrameRange) -> CaptureFrame? {
         guard !range.isEmpty else { return nil }
         var earliest: CaptureFrame?

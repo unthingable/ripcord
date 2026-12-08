@@ -429,9 +429,11 @@ final class AudioAlignmentAndStoreTests: XCTestCase {
     }
 
     func testResamplerOnlyCoalescesOneFrameForContinuousNativeInput() {
-        let current = chunk(startFrame: 101, samples: [1, 1]).timing
+        var current = chunk(startFrame: 101, samples: [1, 1]).timing
+        current.clockScalar = 1.0001
         let expected = chunk(startFrame: 100, samples: [1, 1]).timing.hostTime
         XCTAssertEqual(current.coalescingResampledStart(expectedHostTime: expected, nativeContiguous: true).hostFramePosition, 100)
+        XCTAssertEqual(current.coalescingResampledStart(expectedHostTime: expected, nativeContiguous: true).clockScalar, 1.0001)
         XCTAssertEqual(current.coalescingResampledStart(expectedHostTime: expected, nativeContiguous: false).hostFramePosition, 101)
     }
 
