@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.17.1] - 2026-12-09
+
+### Added
+  * Manual "Check for updates" button in the main panel (next to Settings, transforming into the update indicator when a release is available) and next to the version in Settings.
+
+### Fixed
+  * Enable native macOS tooltips reliably on hover in the menu bar panel without requiring prior window focus.
+
 ## [0.17.0] - 2026-12-08
 
 ### Added
