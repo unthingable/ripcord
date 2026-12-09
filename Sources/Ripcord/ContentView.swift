@@ -50,7 +50,6 @@ struct ContentView: View {
 
     @Bindable var manager: RecordingManager
     var updateChecker: UpdateChecker
-    @State private var showUpdatePopover = false
 
     @State private var transcribeTarget: RecordingInfo?
     @State private var postRecordingTranscriptionTarget: RecordingInfo?
@@ -100,6 +99,8 @@ struct ContentView: View {
                 setupGlobalHotkey()
                 manager.refreshSystemMicMode()
                 updateChecker.checkIfNeeded()
+                enableMenuBarTooltips()
+                DispatchQueue.main.async { enableMenuBarTooltips() }
             }
             .onChange(of: manager.pendingPostRecordingTranscription?.url) { _, newURL in
                 guard newURL != nil,
@@ -340,6 +341,12 @@ struct ContentView: View {
         }
     }
 
+    private func enableMenuBarTooltips() {
+        for window in menuBarWindows {
+            window.allowsToolTipsWhenApplicationIsInactive = true
+        }
+    }
+
     private static func isMenuBarPanelVisible() -> Bool {
         NSApp.windows.contains {
             String(describing: type(of: $0)).contains("MenuBarExtraWindow")
@@ -465,23 +472,12 @@ struct ContentView: View {
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             .accessibilityLabel("Settings")
-            if updateChecker.shouldShowBadge || updateChecker.installState != .idle {
-                Button {
-                    showUpdatePopover = true
-                } label: {
-                    Text(updateChecker.installState.isInstalling ? "Updating…" : "↑ \(updateChecker.availableUpdate ?? "Update")")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .instantPopover(isPresented: $showUpdatePopover, arrowEdge: .bottom, onWindow: captureMenuBarWindow) {
-                    UpdatePopover(checker: updateChecker, manager: manager) {
-                        showUpdatePopover = false
-                    }
-                }
-            }
+            UpdateCheckButton(
+                updateChecker: updateChecker,
+                manager: manager,
+                windowReference: menuBarWindowReference
+            )
+            .equatable()
         }
     }
 
@@ -2491,6 +2487,77 @@ private struct LatencyControlPanel: View {
 
     private func syncText() {
         text = Self.format(valueBinding.wrappedValue)
+    }
+}
+
+private struct UpdateCheckButton: View, Equatable {
+    let updateChecker: UpdateChecker
+    let manager: RecordingManager
+    let windowReference: WeakWindowReference
+    @State private var showUpdatePopover = false
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.updateChecker === rhs.updateChecker
+            && lhs.manager === rhs.manager
+    }
+
+    var body: some View {
+        if updateChecker.shouldShowBadge || updateChecker.installState != .idle {
+            Button {
+                showUpdatePopover = true
+            } label: {
+                Text(updateChecker.installState.isInstalling ? "Updating…" : "↑ \(updateChecker.availableUpdate ?? "Update")")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Update available")
+            .instantPopover(isPresented: $showUpdatePopover, arrowEdge: .bottom, onWindow: { window in
+                if String(describing: type(of: window)).contains("MenuBarExtraWindow") {
+                    windowReference.window = window
+                }
+            }) {
+                UpdatePopover(checker: updateChecker, manager: manager) {
+                    showUpdatePopover = false
+                }
+            }
+        } else {
+            switch updateChecker.checkState {
+            case .failed(let message):
+                Button {
+                    updateChecker.checkManually()
+                } label: {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+                .buttonStyle(.plain)
+                .help("Update check failed: \(message)")
+                .accessibilityLabel("Update check failed. Click to retry.")
+            case .idle, .checking, .upToDate:
+                Button {
+                    updateChecker.checkManually()
+                } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(updateChecker.checkState == .checking ? .tertiary : .secondary)
+                .disabled(updateChecker.checkState == .checking)
+                .help(
+                    updateChecker.checkState == .checking
+                        ? "Checking for updates…"
+                        : updateChecker.checkState == .upToDate
+                            ? "Up to date"
+                            : "Check for updates"
+                )
+                .accessibilityLabel(
+                    updateChecker.checkState == .checking
+                        ? "Checking for updates"
+                        : "Check for updates"
+                )
+            }
+        }
     }
 }
 

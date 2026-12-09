@@ -265,6 +265,35 @@ struct SettingsView: View {
                             showUpdatePopover = false
                         }
                     }
+                } else {
+                    Text("·")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    switch updateChecker.checkState {
+                    case .checking:
+                        Text("Checking…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    case .upToDate:
+                        Text("Up to date")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    case .failed(let message):
+                        Button("Check failed") {
+                            updateChecker.checkManually()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .help(message)
+                    case .idle:
+                        Button("Check for updates") {
+                            updateChecker.checkManually()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
                 }
             }
             .padding(8)

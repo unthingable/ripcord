@@ -145,11 +145,19 @@ enum VersionComparison {
     }
 }
 
+enum CheckState: Equatable {
+    case idle
+    case checking
+    case upToDate
+    case failed(String)
+}
+
 @Observable
 @MainActor
 final class UpdateChecker {
     var latestRelease: GitHubRelease?
     var installState: InstallState = .idle
+    private(set) var checkState: CheckState = .idle
     private(set) var dismissedVersion: String?
 
     private let repo = "unthingable/ripcord"
@@ -158,6 +166,7 @@ final class UpdateChecker {
     private let defaults: UserDefaults
     private let dismissedKey = "dismissedUpdateVersion"
     private let versionOverride: String?
+    private var checkResetTask: Task<Void, Never>?
 
     init(defaults: UserDefaults = .standard, currentVersion: String? = nil) {
         self.defaults = defaults
@@ -185,25 +194,62 @@ final class UpdateChecker {
         Task { await check() }
     }
 
-    func check() async {
-        guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") else { return }
+    func checkManually() {
+        guard checkState != .checking else { return }
+        checkResetTask?.cancel()
+        checkState = .checking
+        Task { await check(userInitiated: true) }
+    }
+
+    func check(userInitiated: Bool = false) async {
+        guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") else {
+            if userInitiated { finishManualCheck(error: "Invalid release URL.") }
+            return
+        }
         do {
             let (data, response) = try await URLSession.shared.data(from: url)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 throw NSError(domain: "Update", code: (response as? HTTPURLResponse)?.statusCode ?? -1, userInfo: [NSLocalizedDescriptionKey: "Update check returned an unsuccessful HTTP response."])
             }
-            try acceptCheckResponse(data: data, statusCode: http.statusCode)
+            try acceptCheckResponse(data: data, statusCode: http.statusCode, userInitiated: userInitiated)
             if let update = availableUpdate { logger.info("Update available: \(update)") }
-        } catch { logger.error("Update check failed: \(error.localizedDescription)") }
+        } catch {
+            logger.error("Update check failed: \(error.localizedDescription)")
+            if userInitiated { finishManualCheck(error: error.localizedDescription) }
+        }
     }
 
-    func acceptCheckResponse(data: Data, statusCode: Int) throws {
+    func acceptCheckResponse(data: Data, statusCode: Int, userInitiated: Bool = false) throws {
         guard (200..<300).contains(statusCode) else {
             throw NSError(domain: "Update", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "Update check returned HTTP \(statusCode)."])
         }
         let release = try GitHubRelease.parse(data)
         latestRelease = release
         lastCheck = Date()
+        if userInitiated {
+            if availableUpdate != nil {
+                dismissedVersion = nil
+                defaults.removeObject(forKey: dismissedKey)
+                checkState = .idle
+            } else {
+                checkState = .upToDate
+                scheduleCheckStateReset(after: 4)
+            }
+        }
+    }
+
+    private func finishManualCheck(error: String) {
+        checkState = .failed(error)
+        scheduleCheckStateReset(after: 5)
+    }
+
+    private func scheduleCheckStateReset(after seconds: UInt64) {
+        checkResetTask?.cancel()
+        checkResetTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            guard !Task.isCancelled, let self, self.checkState != .checking else { return }
+            self.checkState = .idle
+        }
     }
 
     func eligibility(bundleURL: URL = Bundle.main.bundleURL, version: String? = nil, fileManager: FileManager = .default) -> SelfUpdateEligibility {

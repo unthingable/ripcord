@@ -152,4 +152,25 @@ final class UpdateCheckerTests: XCTestCase {
         checker.latestRelease = GitHubRelease(tagName: "v0.18.0", releaseURL: nil, assetURL: nil)
         XCTAssertTrue(checker.shouldShowBadge)
     }
+
+    @MainActor
+    func testManualCheckClearsDismissalAndReportsUpToDate() throws {
+        let suite = "UpdateCheckerTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let checker = UpdateChecker(defaults: defaults, currentVersion: "0.17.0")
+        let sameVersionJSON = #"{"tag_name":"v0.17.0","assets":[]}"#.data(using: .utf8)!
+        try checker.acceptCheckResponse(data: sameVersionJSON, statusCode: 200, userInitiated: true)
+        XCTAssertEqual(checker.checkState, .upToDate)
+
+        let newerJSON = #"{"tag_name":"v0.18.0","assets":[{"name":"ripcord-v0.18.0.zip","browser_download_url":"https://x/ripcord-v0.18.0.zip"}]}"#.data(using: .utf8)!
+        try checker.acceptCheckResponse(data: newerJSON, statusCode: 200, userInitiated: false)
+        checker.dismissCurrentVersion()
+        XCTAssertFalse(checker.shouldShowBadge)
+
+        try checker.acceptCheckResponse(data: newerJSON, statusCode: 200, userInitiated: true)
+        XCTAssertTrue(checker.shouldShowBadge)
+        XCTAssertEqual(checker.checkState, .idle)
+    }
 }
